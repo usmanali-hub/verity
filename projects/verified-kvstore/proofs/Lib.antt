@@ -1,0 +1,85 @@
+-- Proof obligations for verified-kvstore, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge routes;
+-- not yet machine-checked (see ../README.md, Status). Every
+-- obligation below is listed so the pending machine check has a
+-- checklist; none is claimed discharged until AnTT accepts it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_kvstore.crate.needs as needs
+
+-- `new`: the empty entry list has size 0, no pair of distinct
+-- indices exists, and 0 ≤ capacity. All goals close by unfolding
+-- the specs definitions.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `find`: loop invariant — no entry before i has the key; measure
+-- (entries.len() - i) decreases. Exit goals: the Ok case reads the
+-- key off the branch fact; the Err case is the invariant at
+-- i = length. Same shape as verified-ledger's `find`.
+pub find {𝓁} : needs.find-needs {𝓁}
+
+find = record { returns = λ known. elim known.exit.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `get`: splits on find's result. Ok arm: find's ensures clause
+-- gives i in range (discharging `at`'s precondition, the
+-- verified-vec pattern) and entry_key i ≡ key, so the value read
+-- is lookup's first match — distinct_keys rules out an earlier
+-- match with a different value, which is the one non-arithmetic
+-- step: lookup_in's recursion must be unfolded to position i,
+-- using the loop invariant's "no match before i" fact carried
+-- through find's Err-style reasoning. Err arm: find's ensures
+-- clause says no entry has the key, so lookup_in recurses to
+-- None. That induction over the entry list is stated, not yet
+-- machine-checked.
+pub get {𝓁} : needs.get-needs {𝓁}
+
+get = record { returns = λ known. elim known.find.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `put`: three branch families.
+-- - Overwrite (find Ok): one point update at i. lookup at key
+--   becomes Some value (entry_key i ≡ key plus distinct_keys, so
+--   no earlier entry shadows it); the frame clause — every other
+--   key's lookup unchanged — is lookup_in unfolding past the
+--   updated entry, which needs the same list induction as `get`.
+--   Size is unchanged (point update), distinct_keys preserved
+--   (keys do not move).
+-- - Insert (find Err, size < capacity): push's ensures clause
+--   (self.new ≡ self.old ++ [value]) plus lookup_in on an appended
+--   list: the new entry is the only match for key (find's Err
+--   clause says no old entry matches), and every other key's
+--   lookup recurses through the old entries first, unchanged.
+--   Size grows by one and stays ≤ capacity by the branch fact.
+-- - Full (find Err, size = capacity): the return precedes any
+--   mutation, so self.new ≡ self.old by construction.
+pub put {𝓁} : needs.put-needs {𝓁}
+
+put = record { returns = λ known. grind_qf }
+
+-- `delete`: two branch families.
+-- - Found (find Ok): swap_remove replaces slot i with the last
+--   entry (or just drops the last). Obligations: lookup at key is
+--   None afterwards (the only matching entry is gone — distinct_
+--   keys again), size drops by one, and the frame clause holds
+--   because the moved entry keeps its key and value, so every
+--   other key's first match is the same entry as before. The
+--   swap case (i not last) is the fiddly one: lookup_in must be
+--   shown insensitive to entry order for keys other than the
+--   deleted one, which follows from distinct_keys plus the
+--   recursion, and is the obligation most likely to need a
+--   handwritten lemma rather than grind_qf alone.
+-- - Absent (find Err): no mutation; result false and the store is
+--   unchanged by construction.
+pub delete {𝓁} : needs.delete-needs {𝓁}
+
+delete = record { returns = λ known. grind_qf }
+
+-- `size`: the result is the entry count by definition; the bound
+-- is the second half of the distinct_keys invariant.
+pub size {𝓁} : needs.size-needs {𝓁}
+
+size = record { returns = λ known. grind_qf }

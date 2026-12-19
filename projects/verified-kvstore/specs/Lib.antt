@@ -1,0 +1,54 @@
+-- Contract vocabulary for verified-kvstore, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values: the
+-- entry list is a list, keys and values are natural numbers, and a
+-- lookup result is an Option of a natural.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth, any
+
+-- The value stored under a key, or None if the key is absent. The
+-- store's distinct_keys invariant means at most one entry matches,
+-- so "the first match" and "the match" are the same thing; lookup
+-- is defined by recursion on the entry list and the invariant is
+-- what lets proofs treat it as a function of the key alone.
+abbrev pub lookup : Store → ℕ → Option ℕ
+
+lookup store key = lookup_in store.entries key
+
+abbrev pub lookup_in : List Entry → ℕ → Option ℕ
+
+lookup_in [] key = None
+
+lookup_in (e :: rest) key =
+    if e.key ≡ key then Some e.value else lookup_in rest key
+
+abbrev pub contains : Store → ℕ → Prop
+
+contains store key = lookup store key ≢ None
+
+abbrev pub size : Store → ℕ
+
+size store = length store.entries
+
+abbrev pub capacity : Store → ℕ
+
+capacity store = store.capacity
+
+abbrev pub entry_key : Store → ℕ → ℕ
+
+entry_key store i = (nth store.entries i).key
+
+-- The ghost invariant every Store carries: keys are unique, so a
+-- lookup never has two candidate values, and the entry count is
+-- within capacity. `new` establishes it; `put` and `delete`
+-- preserve it; `get` and the frame clauses rely on it. Reviewing
+-- this definition is part of reviewing the contract (see
+-- ../../STUDY.md): a store that allowed duplicate keys would make
+-- "get after put returns the stored value" meaningless.
+abbrev pub distinct_keys : Store → Prop
+
+distinct_keys store =
+    (∀ i j. i < size store → j < size store → i ≢ j →
+        entry_key store i ≢ entry_key store j)
+    × size store ≤ capacity store

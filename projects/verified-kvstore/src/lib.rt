@@ -1,0 +1,170 @@
+// verified-kvstore: a key-value store whose isolation rules are proved.
+//
+// The contract, in plain English:
+// - `get` after `put` returns the stored value: if the last write to a
+//   key stored v, and nothing deleted the key since, `get` returns v.
+// - `put` overwrites only its own key. Every other key keeps exactly
+//   the value (or absence) it had before the call.
+// - `delete` makes `get` return None for that key and leaves every
+//   other key unchanged. Deleting a key that is not there changes
+//   nothing and reports false.
+// - The store is bounded: it holds at most `capacity` entries. A `put`
+//   of a new key into a full store fails and changes nothing; a `put`
+//   that overwrites an existing key always succeeds, full or not.
+// - Failed operations change nothing: every error return leaves the
+//   store exactly as it was.
+// - Keys are unique: the store never holds two entries for one key,
+//   so `get` has exactly one value to return. This is the type's
+//   ghost invariant, stated in specs/ as `distinct_keys`.
+//
+// Representation: a Vec of entries searched linearly, like
+// verified-ledger's account list. The interesting proof is not the
+// search; it is the frame property — every write states what it does
+// to its own key and that it touches nothing else, for all keys.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination (the search
+// loop is bounded by the entry count; every `at` call is discharged
+// by `find`'s ensures clause, the verified-vec pattern).
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-checking
+// needs the 32 GiB Rattle build (see ../../STUDY.md); pending
+// hardware. The same contracts run today in ../../demos/kvstore.py
+// under contractkit.
+
+#[derive(Drop)]
+pub struct Entry {
+    key: u32,
+    value: u64,
+}
+
+#[derive(Drop)]
+pub enum StoreError {
+    // A put of a new key into a full store. Carries the capacity so
+    // the caller can see the bound it hit.
+    Full { capacity: usize },
+}
+
+// Ghost invariant (stated in specs/Lib.antt as `distinct_keys`):
+// no two entries share a key, and the entry count never exceeds
+// capacity. Every mutating method preserves it; `get` relies on it.
+#[derive(Drop)]
+pub struct Store {
+    entries: Vec<Entry>,
+    capacity: usize,
+}
+
+impl Store {
+    #[total]
+    pub fn new(capacity: usize) -> Store
+        ensures {
+            specs.size result ≡ 0
+            × specs.capacity result ≡ capacity
+            × specs.distinct_keys result
+        }
+    {
+        Store { entries: Vec::new(), capacity }
+    }
+
+    #[total]
+    pub fn get(&self, key: u32) -> Option<u64>
+        ensures { result ≡ specs.lookup self.now key }
+    {
+        match self.find(key) {
+            Ok(i) => Some(self.entries.at(i).value),
+            Err(()) => None,
+        }
+    }
+
+    #[total]
+    pub fn put(&mut self, key: u32, value: u64) -> Result<(), StoreError>
+        ensures {
+            (result ≡ Ok () →
+                 specs.lookup self.new key ≡ Some value
+                 × (∀ k. k ≢ key →
+                      specs.lookup self.new k ≡ specs.lookup self.old k)
+                 × specs.size self.new ≡
+                      (if specs.contains self.old key
+                       then specs.size self.old
+                       else specs.size self.old + 1))
+            × (result is Err _ → self.new ≡ self.old)
+            × specs.size self.new ≤ specs.capacity self.new
+            × specs.distinct_keys self.new
+        }
+    {
+        match self.find(key) {
+            Ok(i) => {
+                // Overwrite in place: size unchanged, no other entry
+                // touched, uniqueness preserved by construction.
+                self.entries.at_mut(i).value = value;
+                Ok(())
+            }
+            Err(()) => {
+                if self.entries.len() == self.capacity {
+                    // Full and the key is new: fail before any
+                    // mutation, so the store is unchanged.
+                    return Err(StoreError::Full { capacity: self.capacity });
+                }
+                self.entries.push(Entry { key, value });
+                Ok(())
+            }
+        }
+    }
+
+    #[total]
+    pub fn delete(&mut self, key: u32) -> bool
+        ensures {
+            (result ≡ true →
+                 specs.lookup self.new key ≡ None
+                 × specs.size self.new + 1 ≡ specs.size self.old)
+            × (result ≡ false →
+                 specs.lookup self.old key ≡ None
+                 × self.new ≡ self.old)
+            × (∀ k. k ≢ key →
+                 specs.lookup self.new k ≡ specs.lookup self.old k)
+            × specs.distinct_keys self.new
+        }
+    {
+        match self.find(key) {
+            Ok(i) => {
+                // swap_remove moves the last entry into slot i. The
+                // frame clause is about lookup, not positions, so
+                // the moved entry keeps its key and value and every
+                // other key's lookup is unchanged.
+                self.entries.swap_remove(i);
+                true
+            }
+            Err(()) => false,
+        }
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures {
+            result ≡ specs.size self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        self.entries.len()
+    }
+
+    #[total]
+    fn find(&self, key: u32) -> Result<usize, ()>
+        ensures {
+            (result ≡ Ok i → i < length self.now.entries
+                 × specs.entry_key self.now i ≡ key)
+            × (result is Err _ → ∀ i. i < length self.now.entries →
+                 specs.entry_key self.now i ≢ key)
+        }
+    {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries.at(i).key == key {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(())
+    }
+}
