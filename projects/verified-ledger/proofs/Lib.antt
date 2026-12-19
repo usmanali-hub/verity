@@ -1,0 +1,35 @@
+-- Proof obligations for verified-ledger, in the guide's `needs`-record
+-- shape. Sketch of obligations and discharge routes; not yet
+-- machine-checked (see ../README.md, Status).
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_ledger.crate.needs as needs
+
+-- `open`: total grows by exactly the opening balance (push's ensures
+-- clause, self.new ≡ self.old ++ [value], plus arithmetic over sum).
+pub open {𝓁} : needs.open-needs {𝓁}
+
+open = record { returns = λ known. grind_qf }
+
+-- `find`: loop invariant — no account before i has the id; measure
+-- (accounts.len() - i) decreases. Exit goals: Ok case reads the id off
+-- the branch fact; Err case is the invariant at i = length.
+pub find {𝓁} : needs.find-needs {𝓁}
+
+find = record { returns = λ known. elim known.exit.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `transfer`: three branch families.
+-- - find(to) or find(from) errors: self.new ≡ self.old by construction
+--   (no mutation happened yet), total trivially conserved.
+-- - InsufficientFunds: same, the return precedes any mutation.
+-- - Success: debit and credit cancel in the total (arithmetic over
+--   sum/map with two point updates); the no-underflow obligation on
+--   `-=` is discharged by the branch fact available ≥ cents; the
+--   no-overflow obligation on `+=` needs total ≤ u64 max, which follows
+--   from conservation plus every balance ≤ total.
+pub transfer {𝓁} : needs.transfer-needs {𝓁}
+
+transfer = record { returns = λ known. grind_qf }

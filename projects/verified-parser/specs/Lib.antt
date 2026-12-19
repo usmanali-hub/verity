@@ -1,0 +1,25 @@
+-- Contract vocabulary for verified-parser. The spec printer is the
+-- mathematical definition the code printer must match; canonical and
+-- malformed describe input text in spec terms.
+
+from Prim.Native.Nat use ℕ
+
+abbrev pub print : Expr → String
+
+print (Num n) = show_nat n
+
+print (Add a b) = "(" ++ print a ++ " + " ++ print b ++ ")"
+
+print (Sub a b) = "(" ++ print a ++ " - " ++ print b ++ ")"
+
+print (Mul a b) = "(" ++ print a ++ " * " ++ print b ++ ")"
+
+-- canonical s: the printed form of the expression s denotes, when s
+-- denotes one. Defined by recursion on the grammar; the round-trip
+-- proof shows parse inverts print on exactly this image.
+abbrev pub canonical : List Byte → String
+
+-- malformed s: s is outside the grammar's language. The parser's
+-- Err clause is only as strong as this definition, which is why the
+-- contract review reads specs/ first (see ../../STUDY.md).
+abbrev pub malformed : List Byte → Prop

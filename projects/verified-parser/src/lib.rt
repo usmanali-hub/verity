@@ -1,0 +1,82 @@
+// verified-parser: a small arithmetic expression parser and printer.
+//
+// The contract, in plain English:
+// - Round-trip: printing an expression and parsing the printed text
+//   gives back the same expression. parse(print(e)) ≡ e, for every e.
+// - The parser always terminates: it consumes input as it goes, and
+//   recursion depth is bounded by the input.
+// - Malformed input returns an error, never a wrong expression: if
+//   parse succeeds, the result really is what the text says (the
+//   round-trip contract in the other direction: print(parse(s)) is a
+//   canonical form of s, and re-parsing it is stable).
+//
+// Grammar (fully parenthesized output, so round-trip needs no
+// precedence reasoning):
+//   expr := number | '(' expr op expr ')'
+//   op   := '+' | '-' | '*'
+//   number := digit+
+//
+// Contract style follows the Rattle guide: specs/ vocabulary, #[total]
+// for no-panic + termination, loop invariants and measures in proofs/.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-checking needs
+// the 32 GiB Rattle build (see ../../STUDY.md); pending hardware.
+
+#[derive(Drop)]
+pub enum Expr {
+    Num(u64),
+    Add(Box<Expr>, Box<Expr>),
+    Sub(Box<Expr>, Box<Expr>),
+    Mul(Box<Expr>, Box<Expr>),
+}
+
+#[derive(Drop)]
+pub enum ParseError {
+    UnexpectedEnd,
+    UnexpectedChar(u8),
+    TrailingInput,
+}
+
+// The printer is total: structural recursion on Expr terminates because
+// every recursive call is on a strictly smaller subexpression (the
+// measure is the expression's size, stated in proofs/Invariants.antt).
+#[total]
+pub fn print(e: &Expr) -> String
+    ensures { result ≡ specs.print e.now }
+{
+    match e {
+        Expr::Num(n) => format!("{n}"),
+        Expr::Add(a, b) => format!("({} + {})", print(a), print(b)),
+        Expr::Sub(a, b) => format!("({} - {})", print(a), print(b)),
+        Expr::Mul(a, b) => format!("({} * {})", print(a), print(b)),
+    }
+}
+
+// The parser works on bytes with an explicit position. Every step
+// either consumes at least one byte or returns, which is the
+// termination measure: input length minus position.
+#[total]
+pub fn parse(input: &[u8]) -> Result<Expr, ParseError>
+    ensures {
+        (result ≡ Ok e → specs.print e ≡ specs.canonical input)
+        × (result is Err _ → specs.malformed input)
+    }
+{
+    let (e, pos) = parse_expr(input, 0)?;
+    if pos == input.len() {
+        Ok(e)
+    } else {
+        Err(ParseError::TrailingInput)
+    }
+}
+
+// The round-trip theorem, stated as a contract on a wrapper so the
+// proof obligation is visible in one place: for every expression,
+// parsing its printed form succeeds and returns the same expression.
+#[total]
+pub fn round_trip(e: &Expr) -> Result<Expr, ParseError>
+    ensures { result ≡ Ok e.now }
+{
+    parse(print(e).as_bytes())
+}

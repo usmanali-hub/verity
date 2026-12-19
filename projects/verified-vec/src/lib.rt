@@ -1,0 +1,57 @@
+// verified-vec: bounds-safe vector access and sorted insert.
+//
+// Contracts in plain English:
+// - `at` returns the element at `index`. The caller proves the index is
+//   in range, so the read needs no bounds check.
+// - `get` is the checked wrapper: Some(element) in range, None outside.
+// - `insert_sorted` keeps a sorted vector sorted, adds exactly one
+//   element, and neither drops nor duplicates any other element.
+//
+// `at` is copied from the Rattle root README's Overview section
+// (https://github.com/anthropics/rattle). `get` and `insert_sorted`
+// follow the guide's contract style (self.old/self.new, specs/ vocabulary,
+// #[total] for no-panic + termination):
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-checking needs
+// the 32 GiB Rattle build (see ../../STUDY.md); pending hardware.
+
+impl<T> Vec<T> {
+    #[total]
+    pub fn at(&self, index: usize) -> &T
+        requires { index < length self.now }
+        ensures { specs.IsAt self.now index result.now }
+    {
+        unsafe { &*self.buffer.as_ptr().add(index) }
+    }
+
+    #[total]
+    pub fn get(&self, index: usize) -> Option<&T>
+        ensures {
+            (index < length self.now → ∃ v. result ≡ Some v × specs.IsAt self.now index v.now)
+            × (length self.now ≤ index → result ≡ None)
+        }
+    {
+        if index < self.len() {
+            Some(self.at(index))
+        } else {
+            None
+        }
+    }
+}
+
+#[total]
+pub fn insert_sorted(v: &mut Vec<u64>, value: u64)
+    requires { specs.sorted v.old }
+    ensures { specs.is_sorted_insert v.old value v.new }
+{
+    let mut i = 0;
+    // Loop invariant and termination measure live in
+    // proofs/Invariants.antt: v[0..i] stays sorted with every element
+    // ≤ value, the multiset of v is unchanged during the scan, and the
+    // measure (v.len() - i) decreases each iteration.
+    while i < v.len() && v.at(i) < &value {
+        i += 1;
+    }
+    v.insert(i, value);
+}

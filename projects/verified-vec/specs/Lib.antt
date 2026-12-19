@@ -1,0 +1,17 @@
+-- Contract vocabulary for verified-vec, following the guide's `larger`
+-- example (specs/Lib.antt in the guide's walkthrough crate).
+-- `sorted`, `length`, and `count` come from the AnTT prelude for lists;
+-- IsAt is the standard library's accessor specification used by `at`.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, sorted, count
+
+-- The new list is sorted, has one more element than the old, and holds
+-- exactly the old elements plus the inserted value.
+abbrev pub is_sorted_insert : List ℕ → ℕ → List ℕ → Prop
+
+is_sorted_insert old value new =
+    sorted new
+    × length new ≡ length old + 1
+    × (∀ x. count x new ≡ count x old + (if x ≡ value then 1 else 0))

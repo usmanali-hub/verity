@@ -1,2 +1,74 @@
-# rattlelab
-Verified code experiments in Rattle, Anthropic's proof-carrying language
+# verity
+
+Verity: projects in Rattle, Anthropic's proof-carrying language.
+
+Rattle is a Rust-like language where functions carry `requires`/`ensures` contracts that are proved in the AnTT proof assistant, with proofs carried down to the executable's bytes. Anthropic released it as a research preview on 2026-12-17, built for a world where LLMs write most code. verity is a flagship collection of projects written in that style: real programs whose important properties are stated as contracts and proved, not sampled by tests.
+
+## Projects
+
+| Project | Contract in one line |
+| --- | --- |
+| [verified-ledger](projects/verified-ledger/) | Transfers conserve total money; no balance goes negative; failed transfers change nothing. |
+| [verified-vec](projects/verified-vec/) | Index access is in range by proof; sorted insert keeps the vector sorted and preserves every element. |
+| [verified-parser](projects/verified-parser/) | Parse after print returns the same expression; the parser always terminates; bad input errors, never misparses. |
+
+Each project follows the Rattle crate layout (`src/`, `specs/`, `proofs/`) and its README states the contract in plain English, what the proof must show, and its honest status.
+
+## Status, stated plainly
+
+The Rattle projects are written and reviewed against the Rattle guide (https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md). They are **not yet machine-checked**: building Rattle from source needs 32 GiB of memory and 4–6 hours on 12 cores, beyond the machine this repo was written on. Machine-checking is pending hardware, and every project README says so. No proof in this repo is claimed checked when it was not.
+
+## Companion tooling: contractkit
+
+`contractkit/` runtime-checks the same contract style in Python today: `@requires` and `@ensures` decorators with `old()` value capture, plus a checker CLI that runs a module's `example_*` contract examples and reports them like a proof-obligation list. Runtime checking covers the executions tried; it is not proof. It exists so the contracts in this repo are enforced on real runs while the proof hardware is pending.
+
+```bash
+python -m contractkit check demos/ledger.py          # the ledger contract, holding
+python -m contractkit check demos/ledger_broken.py   # the same contract, catching a bug
+```
+
+Real output from the broken demo (a transfer that credits without debiting — money from nothing):
+
+```
+contractkit check: demos/ledger_broken.py
+
+Contracts registered (2):
+  BrokenLedger.transfer: ensures lambda self, source, dest, cents, old: _total(self.accounts)
+  BrokenLedger.transfer: requires lambda self, source, dest, cents: cents > 0
+
+Contract examples (1):
+  FAIL  example_transfer_conserves_total
+        contract violation in BrokenLedger.transfer: ensures clause failed
+          clause: lambda self, source, dest, cents, old: _total(self.accounts)
+          values: source=1, dest=2, cents=2525, result=None, old={source=1, dest=2, cents=2525}
+
+Verdict: FAIL — 1 of 1 examples failed
+Note: runtime checking covers the executions tried, not all inputs. This is not a proof.
+```
+
+The good ledger passes all 5 of its contract examples, including 50 transfers across 5 accounts staying balanced and failed transfers changing nothing. Tests: `pytest` — 13 passed.
+
+## Quickstart
+
+```bash
+python -m pytest                                     # contractkit tests
+python -m contractkit check demos/ledger.py          # runtime-check the ledger contract
+```
+
+Python 3.11+, standard library only; pytest is the sole dev dependency. The Rattle projects need the Rattle toolchain (see STUDY.md for build requirements).
+
+## Reading guide
+
+- `STUDY.md` — the working knowledge for writing these projects: how to write a contract, how a proof obligation is discharged, what is proved vs trusted, build requirements. Grounded in the Rattle repo, cited throughout.
+- `projects/` — the Rattle projects, each with its own README.
+- `contractkit/` — runtime contract checking in Rattle's style.
+- `demos/` — the ledger contract running today, plus the broken variant the checker catches.
+
+## Roadmap
+
+1. Build Rattle when hardware allows (32 GiB RAM); machine-check all three projects and publish the verdicts, including the axioms each proof uses.
+2. Port the ledger demo's remaining cases to real Rattle proofs; grow verified-vec with a verified binary search.
+3. Further verified projects: a verified key-value store (get after put returns the value; deletes are final), a verified scheduler (no task runs twice; deadlines respected or reported), and a verified tokenizer (tokens reassemble to the exact input bytes).
+4. Contract generation for LLM-written code: draft `requires`/`ensures` clauses from a function's intent, check them at runtime with contractkit, and promote the survivors to Rattle proofs.
+
+Companion Rattle projects live in [rattlelab](https://github.com/usmanali-hub/rattlelab), the wider Rattle projects collection; verity is the flagship verified-code repo.

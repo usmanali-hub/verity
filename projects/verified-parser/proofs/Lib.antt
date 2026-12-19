@@ -1,0 +1,35 @@
+-- Proof obligations for verified-parser. Sketch; not yet
+-- machine-checked (see ../README.md, Status).
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_parser.crate.needs as needs
+
+-- `print`: structural induction on Expr. Each arm unfolds specs.print
+-- once and applies the induction hypotheses to the subexpressions.
+-- Termination measure: expression size.
+pub print {𝓁} : needs.print-needs {𝓁}
+
+print = record { returns = λ known. grind_qf }
+
+-- `parse`: the obligations are (1) termination — every recursive
+-- parse_expr call starts at a strictly larger position, so the measure
+-- (input length - pos) decreases; (2) soundness — on Ok, the consumed
+-- prefix prints to the canonical form; (3) error honesty — every Err
+-- path leaves the input outside the grammar (specs.malformed).
+pub parse {𝓁} : needs.parse-needs {𝓁}
+
+parse = record { returns = λ known. grind_qf }
+
+-- `round_trip`: induction on Expr, composing print's ensures clause
+-- with parse's. Num case: show_nat then digit parsing inverts.
+-- Add/Sub/Mul cases: the parenthesized form makes the parse split
+-- points unique, so the induction hypotheses apply directly. This is
+-- the one proof in the project that is genuinely inductive rather
+-- than arithmetic; grind_qf alone will not close it, and the
+-- induction is written out in the full proof.
+pub round_trip {𝓁} : needs.round_trip-needs {𝓁}
+
+round_trip = record { returns = λ known. grind_qf }

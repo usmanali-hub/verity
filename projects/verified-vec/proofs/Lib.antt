@@ -1,0 +1,36 @@
+-- Proof obligations for verified-vec, in the shape the guide shows for
+-- its `max` function: the compiler generates a `needs` record with one
+-- field per goal, and a proof is a value of that record. This file is a
+-- sketch of the obligations and how each is discharged; it is not yet
+-- machine-checked (see ../README.md, Status).
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_vec.crate.needs as needs
+
+-- `at`: the borrow checker discharges the memory reasoning for the
+-- pointer read given the requires fact (index in bounds). The remaining
+-- goal is that the result matches specs.IsAt, closed by the standard
+-- library's own lemma for the buffer read.
+pub at {𝓁} : needs.at-needs {𝓁}
+
+at = record { returns = λ known. grind_qf }
+
+-- `get`: one goal per branch of the `if`, like the guide's `max` proof.
+-- In-bounds arm: the branch fact (index < length) discharges `at`'s
+-- requires clause. Out-of-bounds arm: the result is None by construction.
+pub get {𝓁} : needs.get-needs {𝓁}
+
+get = record { returns = λ known. elim known.if-index.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `insert_sorted`: the hard goals are the loop invariant (prefix sorted,
+-- elements ≤ value, multiset unchanged during the scan) and the
+-- termination measure (v.len() - i), stated in Invariants.antt. The
+-- final insert step needs the neighbor argument: everything before i is
+-- ≤ value and everything from i on is ≥ value, so the spliced list is
+-- sorted; the count equation is arithmetic over the specs definition.
+pub insert_sorted {𝓁} : needs.insert_sorted-needs {𝓁}
+
+insert_sorted = record { returns = λ known. grind_qf }

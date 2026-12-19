@@ -1,0 +1,23 @@
+-- Contract vocabulary for verified-ledger, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values: an account
+-- list is a list, balances are natural numbers.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use map, sum, nth
+
+abbrev pub total : List Account → ℕ
+
+total accounts = sum (map cents accounts)
+
+-- The balance of the account with the given id. Accounts are opened
+-- with fresh ids (open's ensures clause), so at most one account
+-- matches; balance of an unknown id is 0 by convention and never used
+-- in a success clause.
+abbrev pub balance : Bank → ℕ → ℕ
+
+balance bank id = sum (map cents (filter (λ a. a.id ≡ id) bank.accounts))
+
+abbrev pub account_id : Bank → ℕ → ℕ
+
+account_id bank i = (nth bank.accounts i).id

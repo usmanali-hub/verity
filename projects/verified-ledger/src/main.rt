@@ -1,0 +1,100 @@
+// verified-ledger: accounts and transfers with a conservation contract.
+//
+// The contract, in plain English:
+// - A transfer moves `cents` from one account to another. The total
+//   money in the bank after the call equals the total before it:
+//   transfers neither create nor destroy money.
+// - On success, the source balance drops by exactly `cents` and the
+//   destination rises by exactly `cents`.
+// - On failure (unknown account, insufficient funds), the bank is
+//   unchanged: a failed transfer moves nothing.
+// - No balance ever goes negative. Balances are u64, so this is the
+//   no-underflow obligation on the debit, discharged from the
+//   insufficient-funds check.
+//
+// Adapted from the Rattle repo's bank example
+// (rattle/tests/first_programs/bank/src/main.rt), which is written in the
+// Rust dialect and so carries no contracts: Rattle proves it memory-safe,
+// but its money rules rest on tests. This project states the same rules
+// as contracts, in the guide's style (self.old/self.new, specs/
+// vocabulary, #[total]).
+//
+// Status: written and reviewed against the guide. Machine-checking needs
+// the 32 GiB Rattle build (see ../../STUDY.md); pending hardware. The
+// same contracts run today in ../../demos/ledger.py under contractkit.
+
+#[derive(Drop)]
+pub struct Account {
+    id: u32,
+    cents: u64,
+}
+
+#[derive(Drop, Default)]
+pub struct Bank {
+    accounts: Vec<Account>,
+}
+
+#[derive(Drop)]
+pub enum BankError {
+    NoSuchAccount(u32),
+    InsufficientFunds { needed: u64, available: u64 },
+}
+
+impl Bank {
+    #[total]
+    pub fn open(&mut self, cents: u64) -> u32
+        ensures {
+            specs.total self.new.accounts ≡ specs.total self.old.accounts + cents
+            × specs.balance self.new result ≡ cents
+        }
+    {
+        let id = self.accounts.len() as u32 + 1;
+        self.accounts.push(Account { id, cents });
+        id
+    }
+
+    #[total]
+    pub fn transfer(&mut self, from: u32, to: u32, cents: u64)
+        -> Result<(), BankError>
+        ensures {
+            specs.total self.new.accounts ≡ specs.total self.old.accounts
+            × (result ≡ Ok () →
+                 specs.balance self.new from + cents ≡ specs.balance self.old from
+                 × specs.balance self.new to ≡ specs.balance self.old to + cents)
+            × (result is Err _ → self.new ≡ self.old)
+        }
+    {
+        // Destination first, as in the dialect original: never debit
+        // before the credit side is known to exist.
+        let to_idx = self.find(to)?;
+        let from_idx = self.find(from)?;
+        if self.accounts.at(from_idx).cents < cents {
+            return Err(BankError::InsufficientFunds {
+                needed: cents,
+                available: self.accounts.at(from_idx).cents,
+            });
+        }
+        self.accounts.at_mut(from_idx).cents -= cents;
+        self.accounts.at_mut(to_idx).cents += cents;
+        Ok(())
+    }
+
+    #[total]
+    fn find(&self, id: u32) -> Result<usize, BankError>
+        ensures {
+            (result ≡ Ok i → i < length self.now.accounts
+                 × specs.account_id self.now i ≡ id)
+            × (result is Err _ → ∀ i. i < length self.now.accounts →
+                 specs.account_id self.now i ≢ id)
+        }
+    {
+        let mut i = 0;
+        while i < self.accounts.len() {
+            if self.accounts.at(i).id == id {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(BankError::NoSuchAccount(id))
+    }
+}
