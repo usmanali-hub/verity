@@ -1,0 +1,331 @@
+-- Contract vocabulary for verified-tokenizer, following the
+-- guide's specs/Lib.antt pattern. Contracts see mathematical
+-- values: bytes, token ids, and merge ranks are natural numbers;
+-- inputs and outputs are lists. Every definition here is part of
+-- the contract a reviewer must check (see ../../STUDY.md): a wrong
+-- `token_bytes` or `valid_utf8` would make the checked roundtrip
+-- mean something other than what the README says.
+--
+-- Clause map (tokenizer.rattle ensures → definitions below):
+-- 1. Roundtrip: `bytes_of merges result ≡ data` on encode, and
+--    decode's `ids ≡ canonical_encode merges data → result ≡ Ok
+--    data`.
+-- 2. Determinism: `result ≡ canonical_encode merges data`, and
+--    `train ≡ canonical_train corpus num_merges`.
+-- 3. Vocabulary range: `valid_ids`.
+-- 4. Decode rejects, never guesses: decode's Ok/Err clauses over
+--    `bytes_of`, `valid_ids`, and (text level) `valid_utf8`.
+-- 5. Empty input: `data ≡ [] → result ≡ []`, with `bytes_of`
+--    and `canonical_encode` on [] below.
+-- 6. Termination: #[total] in the program; the measures and the
+--    `shorter`/`length_bound` facts are stated here and in
+--    proofs/Lib.antt.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth
+
+abbrev pub vocab_size : List Merge → ℕ
+
+vocab_size merges = 256 + length merges
+
+-- A merge table is well formed when merge i combines two tokens
+-- that already exist at rank i. This is the precondition that
+-- makes the byte table below well defined: entry 256 + i only
+-- ever reads entries before it, and every entry is non-empty
+-- (the non-emptiness lemma is listed in proofs/Lib.antt).
+abbrev pub valid_merges : List Merge → Prop
+
+valid_merges merges =
+    ∀ i. i < length merges →
+        (nth merges i).left < 256 + i
+        × (nth merges i).right < 256 + i
+
+abbrev pub valid_ids : List Merge → List ℕ → Prop
+
+valid_ids merges ids =
+    ∀ id. id ∈ ids → id < vocab_size merges
+
+-- The byte table, built by folding the merges in rank order over
+-- the 256 single-byte entries. Structural recursion on the merge
+-- list: entry 256 + i is the concatenation of two earlier
+-- entries, never of itself.
+abbrev pub byte_entries : ℕ → List (List ℕ)
+
+byte_entries 0 = []
+
+byte_entries (n + 1) = byte_entries n ++ [ [ n ] ]
+
+abbrev pub table_go : List Merge → List (List ℕ) → List (List ℕ)
+
+table_go [] table = table
+
+table_go (m :: rest) table =
+    table_go rest (table ++ [ nth table m.left ++ nth table m.right ])
+
+abbrev pub bytes_table : List Merge → List (List ℕ)
+
+bytes_table merges = table_go merges (byte_entries 256)
+
+abbrev pub token_bytes : List Merge → ℕ → List ℕ
+
+token_bytes merges id = nth (bytes_table merges) id
+
+-- The bytes a sequence of ids denotes: concatenation of each
+-- token's bytes, in order. This is the definition the roundtrip
+-- clause is about.
+abbrev pub bytes_of : List Merge → List ℕ → List ℕ
+
+bytes_of merges [] = []
+
+bytes_of merges (id :: rest) =
+    token_bytes merges id ++ bytes_of merges rest
+
+-- Merge every non-overlapping occurrence of (left, right),
+-- scanning left to right. The two-step recursion is the
+-- left-to-right scan: a matched pair is consumed whole, so
+-- overlapping occurrences are resolved in favour of the earlier
+-- one, exactly as the program's loop does.
+abbrev pub merge_all : List ℕ → ℕ → ℕ → ℕ → List ℕ
+
+merge_all [] left right new_id = []
+
+merge_all (a :: rest) left right new_id =
+    match rest with
+    | [] => [ a ]
+    | b :: tail =>
+        if a ≡ left × b ≡ right
+        then new_id :: merge_all tail left right new_id
+        else a :: merge_all rest left right new_id
+
+abbrev pub pair_present : List ℕ → ℕ → ℕ → Prop
+
+pair_present [] left right = False
+
+pair_present (a :: rest) left right =
+    match rest with
+    | [] => False
+    | b :: _ => (a ≡ left × b ≡ right) ⊎ pair_present rest left right
+
+-- The rank of a pair: the index of its merge, or None. Merges in
+-- a trained table have distinct pairs (training never merges the
+-- same pair twice, because after merging, the pair's components
+-- no longer appear adjacently as themselves); under
+-- `valid_merges` alone a pair could repeat, and `rank_of` takes
+-- the first, matching the program's scan.
+abbrev pub rank_of_go : List Merge → ℕ → ℕ → ℕ → Option ℕ
+
+rank_of_go [] left right rank = None
+
+rank_of_go (m :: rest) left right rank =
+    if m.left ≡ left × m.right ≡ right
+    then Some rank
+    else rank_of_go rest left right (rank + 1)
+
+abbrev pub rank_of : List Merge → ℕ → ℕ → Option ℕ
+
+rank_of merges left right = rank_of_go merges left right 0
+
+-- The lowest-rank adjacent pair present, as (rank, left, right).
+-- The fold keeps the minimum rank seen; ties are impossible
+-- because a pair has one rank.
+abbrev pub lowest_rank_pair_go :
+    List Merge → List ℕ → Option (ℕ × ℕ × ℕ) → Option (ℕ × ℕ × ℕ)
+
+lowest_rank_pair_go merges [] best = best
+
+lowest_rank_pair_go merges (a :: rest) best =
+    match rest with
+    | [] => best
+    | b :: _ =>
+        lowest_rank_pair_go merges rest
+            (match rank_of merges a b with
+             | None => best
+             | Some rank =>
+                 match best with
+                 | None => Some (rank, a, b)
+                 | Some (best_rank, _, _) =>
+                     if rank < best_rank
+                     then Some (rank, a, b)
+                     else best)
+
+abbrev pub lowest_rank_pair :
+    List Merge → List ℕ → Option (ℕ × ℕ × ℕ)
+
+lowest_rank_pair merges ids = lowest_rank_pair_go merges ids None
+
+-- The canonical encoding: one ascending pass over merge ranks,
+-- merging every occurrence of each rank's pair in turn. This is
+-- the specification `encode` must equal. It agrees with the
+-- program's lowest-rank-first loop because merging rank r only
+-- creates pairs of rank greater than r (the new token 256 + r
+-- did not exist before rank r), so no pair of rank ≤ r can
+-- reappear after its pass. That equivalence is the central
+-- lemma in proofs/Lib.antt.
+abbrev pub canonical_go : List Merge → ℕ → List ℕ → List ℕ
+
+canonical_go [] rank ids = ids
+
+canonical_go (m :: rest) rank ids =
+    canonical_go rest (rank + 1)
+        (merge_all ids m.left m.right (256 + rank))
+
+abbrev pub byte_ids : List ℕ → List ℕ
+
+byte_ids [] = []
+
+byte_ids (b :: rest) = b :: byte_ids rest
+
+abbrev pub canonical_encode : List Merge → List ℕ → List ℕ
+
+canonical_encode merges data = canonical_go merges 0 (byte_ids data)
+
+-- Length facts: merging a present pair strictly shortens the
+-- sequence (encode's termination measure), and no encoding has
+-- more tokens than the input has bytes (every token denotes at
+-- least one byte).
+abbrev pub shorter : List ℕ → List ℕ → Prop
+
+shorter result ids = length result < length ids
+
+abbrev pub length_bound : List ℕ → List ℕ → Prop
+
+length_bound ids data = length ids ≤ length data
+
+abbrev pub merges_bound : List Merge → ℕ → Prop
+
+merges_bound merges num_merges = length merges ≤ num_merges
+
+-- Training vocabulary. `count_pair` counts (possibly overlapping)
+-- adjacent occurrences; `most_frequent_pair` folds the sequence
+-- keeping the best pair under the total order: higher count
+-- wins, ties go to the lexicographically smaller pair, and a
+-- pair must occur at least twice to be chosen at all. The total
+-- tie-break is what makes `canonical_train` a function.
+abbrev pub count_pair : List ℕ → ℕ → ℕ → ℕ
+
+count_pair [] left right = 0
+
+count_pair (a :: rest) left right =
+    match rest with
+    | [] => 0
+    | b :: _ =>
+        (if a ≡ left × b ≡ right then 1 else 0)
+        + count_pair rest left right
+
+abbrev pub better_pair :
+    List ℕ → (ℕ × ℕ) → Option (ℕ × ℕ) → Prop
+
+better_pair ids candidate best =
+    count_pair ids candidate.1 candidate.2 ≥ 2
+    × (match best with
+       | None => True
+       | Some (bl, br) =>
+           count_pair ids candidate.1 candidate.2
+               > count_pair ids bl br
+           ⊎ (count_pair ids candidate.1 candidate.2
+                  ≡ count_pair ids bl br
+              × (candidate.1 < bl
+                 ⊎ (candidate.1 ≡ bl × candidate.2 < br))))
+
+abbrev pub most_frequent_pair_go :
+    List ℕ → List ℕ → Option (ℕ × ℕ) → Option (ℕ × ℕ)
+
+most_frequent_pair_go ids [] best = best
+
+most_frequent_pair_go ids (a :: rest) best =
+    match rest with
+    | [] => best
+    | b :: _ =>
+        most_frequent_pair_go ids rest
+            (if better_pair ids (a, b) best
+             then Some (a, b)
+             else best)
+
+abbrev pub most_frequent_pair : List ℕ → Option (ℕ × ℕ)
+
+most_frequent_pair ids = most_frequent_pair_go ids ids None
+
+-- Canonical training: fold `most_frequent_pair` and `merge_all`
+-- for at most num_merges steps. Recursion is on num_merges, so
+-- the definition is total by construction; the program's loop
+-- must be shown to follow the same fold (proofs/Lib.antt).
+abbrev pub canonical_train_go :
+    List ℕ → ℕ → List Merge → List Merge
+
+canonical_train_go ids 0 merges = merges
+
+canonical_train_go ids (n + 1) merges =
+    match most_frequent_pair ids with
+    | None => merges
+    | Some (left, right) =>
+        canonical_train_go
+            (merge_all ids left right (256 + length merges))
+            n
+            (merges ++ [ Merge { left = left, right = right } ])
+
+abbrev pub canonical_train : List ℕ → ℕ → List Merge
+
+canonical_train corpus num_merges =
+    canonical_train_go (byte_ids corpus) num_merges []
+
+-- UTF-8 validity as a recursive predicate on byte lists. A lead
+-- byte fixes the sequence width; every following byte must be a
+-- continuation byte (128 ≤ b < 192); the second-byte ranges
+-- exclude overlong forms, UTF-16 surrogates, and values above
+-- U+10FFFF. This table is the definition `decode_text`'s Err
+-- clause is about — a reviewer checks it against the UTF-8
+-- standard, because the checked program is only as honest as
+-- this predicate.
+abbrev pub cont : ℕ → Prop
+
+cont b = 128 ≤ b × b < 192
+
+abbrev pub second_ok : ℕ → ℕ → Prop
+
+second_ok lead second =
+    cont second
+    × (lead ≡ 224 → second ≥ 160)
+    × (lead ≡ 237 → second < 160)
+    × (lead ≡ 240 → second ≥ 144)
+    × (lead ≡ 244 → second < 144)
+
+abbrev pub valid_utf8 : List ℕ → Prop
+
+valid_utf8 [] = True
+
+valid_utf8 (b :: rest) =
+    (b < 128 × valid_utf8 rest)
+    ⊎ (194 ≤ b × b < 224 × two_byte_ok b rest)
+    ⊎ (224 ≤ b × b < 240 × three_byte_ok b rest)
+    ⊎ (240 ≤ b × b < 245 × four_byte_ok b rest)
+
+abbrev pub two_byte_ok : ℕ → List ℕ → Prop
+
+two_byte_ok lead [] = False
+
+two_byte_ok lead (c :: rest) = cont c × valid_utf8 rest
+
+abbrev pub three_byte_ok : ℕ → List ℕ → Prop
+
+three_byte_ok lead [] = False
+
+three_byte_ok lead (c :: rest) =
+    second_ok lead c
+    × (match rest with
+       | [] => False
+       | d :: tail => cont d × valid_utf8 tail)
+
+abbrev pub four_byte_ok : ℕ → List ℕ → Prop
+
+four_byte_ok lead [] = False
+
+four_byte_ok lead (c :: rest) =
+    second_ok lead c
+    × (match rest with
+       | [] => False
+       | d :: tail =>
+           cont d
+           × (match tail with
+              | [] => False
+              | e :: rest2 => cont e × valid_utf8 rest2))

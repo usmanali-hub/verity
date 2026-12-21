@@ -1,0 +1,189 @@
+-- Proof obligations for verified-tokenizer, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation below is listed so the pending machine check
+-- has a checklist; none is claimed discharged until AnTT accepts
+-- it. The lemmas marked "handwritten" are the ones arithmetic
+-- tactics alone will not close: they need induction over lists.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_tokenizer.crate.needs as needs
+
+-- `byte_table`: the fold invariant is that after rank r the
+-- table has 256 + r entries and entry i is `token_bytes` of the
+-- prefix table — stated against `table_go` directly: the loop
+-- state (table, rank) equals `table_go (merges[0..r])
+-- (byte_entries 256)`; measure `merges.len() - rank`. The two
+-- `at` calls (m.left, m.right) are discharged by `valid_merges`
+-- at rank r: both components are < 256 + r = table length. The
+-- base loop's entries are `byte_entries 256` by a count
+-- induction. Two table lemmas are needed downstream and are
+-- stated here so they are not smuggled in:
+-- - Table length: length (bytes_table merges) ≡ vocab_size
+--   merges. Induction on the fold (each step appends one entry).
+-- - Token bytes are non-empty: every entry of bytes_table
+--   merges has length ≥ 1. Base entries are singletons; a merge
+--   entry concatenates two non-empty entries. Induction on the
+--   fold. This lemma is what makes `length_bound` provable:
+--   a sequence denoting n bytes has at most n tokens.
+pub byte_table {𝓁} : needs.byte_table-needs {𝓁}
+
+byte_table = record { returns = λ known. grind_qf }
+
+-- `merge_all`: the core lemma of the project. Loop invariant,
+-- with `ids[0..i]` consumed and `merged` built so far:
+-- bytes_of merged ++ bytes_of ids[i..] ≡ bytes_of ids, and
+-- merged ≡ merge_all ids[0..i] left right new_id up to the
+-- one-element lookahead the two-step recursion needs (the scan
+-- state at a pair boundary). The pair case uses the requires
+-- fact token_bytes new_id ≡ token_bytes left ++ token_bytes
+-- right; the single case is one append. This is a list
+-- induction in disguise — the invariant's preservation at the
+-- lookahead boundary is the step most likely to need a
+-- handwritten lemma rather than grind_qf alone.
+-- - `shorter`: when pair_present holds, the first matched pair
+--   reduces the count by one and no step increases it. Needs
+--   the lemma length (merge_all ids ...) ≤ length ids with
+--   strictness at a present pair (handwritten: induction
+--   following merge_all's recursion).
+-- - `valid_ids` preservation: every emitted id is either an
+--   input id or new_id, both in range by the requires clauses.
+pub merge_all {𝓁} : needs.merge_all-needs {𝓁}
+
+merge_all = record { returns = λ known. grind_qf }
+
+-- `lowest_rank_pair`: two nested loops. Inner invariant: after
+-- scanning ranks 0..r for the pair at position i, `best` is the
+-- minimum-rank match among pairs at positions < i and ranks
+-- < r at position i. Outer invariant: `best` equals
+-- lowest_rank_pair_go over ids[0..i] from None. Exit gives the
+-- spec equality. The None case of encode relies on the converse
+-- direction: lowest_rank_pair ≡ None exactly when no adjacent
+-- pair has a rank (rank_of completeness: rank_of merges a b ≡
+-- Some r iff merges[r] ≡ (a, b) and no earlier merge matches —
+-- an induction on the merge list, handwritten).
+pub lowest_rank_pair {𝓁} : needs.lowest_rank_pair-needs {𝓁}
+
+lowest_rank_pair = record { returns = λ known. grind_qf }
+
+-- `encode`: the main loop. Invariant at each iteration:
+-- - bytes_of merges ids ≡ data (initially: byte ids denote
+--   their bytes, by the byte_entries entries; preserved by
+--   merge_all's byte clause);
+-- - valid_ids merges ids (initially bytes < 256; preserved by
+--   merge_all);
+-- - ids ≡ canonical_go merges 0 (byte_ids data) advanced
+--   through the ranks already exhausted — the precise form is
+--   the rank-pass equivalence below.
+-- Termination: measure length ids. A Some (rank, left, right)
+-- result gives pair_present ids left right (from
+-- lowest_rank_pair's spec equality), and merge_all's shorter
+-- clause then gives a strictly smaller measure. The length
+-- bound at exit: bytes_of ids ≡ data with every token
+-- non-empty gives length ids ≤ length data (handwritten:
+-- induction on ids with the non-emptiness lemma).
+-- - Canonical equality (determinism) is the hard obligation.
+--   Lemma (handwritten): merging rank r creates only pairs of
+--   rank > r. Proof: a pair created by the merge contains the
+--   new token 256 + r; any merge (a, b) with a or b ≡ 256 + r
+--   sits at a rank > r, because valid_merges forces its
+--   components below 256 + its own rank. Corollary: after
+--   merge_all at rank r, no pair of rank ≤ r is present that
+--   was not already merged — formally, canonical_go's
+--   ascending pass and the lowest-rank loop reach the same
+--   fixed point, by induction on rank: both processes, run to
+--   exhaustion of ranks ≤ r, agree. The induction step needs
+--   merge_all commutation for disjoint-rank pairs in the
+--   no-reappearance form above; this is the obligation most
+--   likely to need handwritten lemmas rather than grind_qf.
+-- - Empty input: byte_ids [] ≡ [] and canonical_go on [] is
+--   [], so the loop exits immediately; arithmetic once the
+--   canonical equality is in hand.
+pub encode {𝓁} : needs.encode-needs {𝓁}
+
+encode = record { returns = λ known. grind_qf }
+
+-- `decode`: scan invariant at position i: ids[0..i] are all in
+-- range and bytes ≡ bytes_of merges ids[0..i]. The range branch
+-- returns Err with the invariant's contrapositive: an Err
+-- means some id is out of range (¬ valid_ids). At exit,
+-- bytes ≡ bytes_of merges ids, and the table lookup in each
+-- iteration is discharged by the same branch fact (id <
+-- vocab_size = table length, by the table-length lemma).
+-- - Roundtrip clause: if ids ≡ canonical_encode merges data,
+--   then bytes_of merges ids ≡ data — this is encode's
+--   byte clause restated through canonical_encode, so the
+--   obligation is discharged by the encode invariant, not by
+--   a new induction: canonical_encode's byte preservation is
+--   merge_all's byte clause folded over ranks (handwritten:
+--   induction on the merge list for canonical_go).
+pub decode {𝓁} : needs.decode-needs {𝓁}
+
+decode = record { returns = λ known. grind_qf }
+
+-- `utf8_check`: the loop consumes one UTF-8 sequence per
+-- iteration. Invariant: bytes[0..i] is valid_utf8 and i sits on
+-- a sequence boundary. Each width case splits on the lead byte
+-- ranges in the spec; the second-byte restrictions are the
+-- spec's second_ok table verbatim, so each branch closes by
+-- arithmetic against the definition once the boundary
+-- invariant gives the case split. The agreement proof is an
+-- induction on the byte list following valid_utf8's recursion
+-- (handwritten): the program's width dispatch must be shown
+-- to select exactly the disjunct the spec selects, including
+-- the truncated-sequence cases (i + width > length ↔ the
+-- spec's False arms).
+pub utf8_check {𝓁} : needs.utf8_check-needs {𝓁}
+
+utf8_check = record { returns = λ known. grind_qf }
+
+-- `decode_text`: composition of decode and utf8_check. Ok case:
+-- decode's Ok clause gives the bytes, utf8_check's branch fact
+-- gives valid_utf8, and the unchecked conversion is discharged
+-- by that same fact (the conversion's precondition is exactly
+-- valid_utf8 of its argument). Err case: decode's Err gives
+-- ¬ valid_ids; the InvalidUtf8 return gives ¬ valid_utf8 of
+-- bytes_of ids by utf8_check's spec equality. No new induction;
+-- the work is plumbing the two spec equalities.
+pub decode_text {𝓁} : needs.decode_text-needs {𝓁}
+
+decode_text = record { returns = λ known. grind_qf }
+
+-- `most_frequent_pair`: the count loop's invariant is
+-- count ≡ count_pair ids left right restricted to starts
+-- before j (count_pair's recursion, induction on ids). The
+-- selection loop's invariant: best ≡ most_frequent_pair_go ids
+-- ids[0..i] None. The `better` test must be shown equal to
+-- specs.better_pair case by case: count comparison, then the
+-- lexicographic tie-break, then the ≥ 2 threshold. Arithmetic
+-- per case once the count invariant is in hand; the count
+-- invariant itself is the handwritten part.
+pub most_frequent_pair {𝓁} : needs.most_frequent_pair-needs {𝓁}
+
+most_frequent_pair = record { returns = λ known. grind_qf }
+
+-- `train`: loop invariant at step s: merges ≡ canonical_train_go
+-- (byte_ids corpus) s [] advanced s steps — precisely, the pair
+-- (ids, merges) equals the state of canonical_train_go after s
+-- unfoldings from (byte_ids corpus, []). Preservation: the
+-- most_frequent_pair spec equality makes the program's choice
+-- the spec's choice, and merge_all's spec equality makes the
+-- id update the spec's update. Exit (None, or s ≡ num_merges)
+-- gives result ≡ canonical_train corpus num_merges.
+-- - valid_merges of the result: each appended merge combines
+--   ids present in the current sequence, which are all
+--   < 256 + (merges so far) — invariant: valid_ids of the
+--   current merges extended by one, i.e. every id in ids is
+--   < 256 + step. Base: bytes < 256. Step: merge_all emits
+--   only input ids and 256 + step. (Handwritten: induction
+--   over steps, using merge_all's valid_ids clause under the
+--   extended table, whose token_bytes equation for the new
+--   token holds by the table construction.)
+-- - merges_bound: one merge per step, at most num_merges
+--   steps; arithmetic.
+pub train {𝓁} : needs.train-needs {𝓁}
+
+train = record { returns = λ known. grind_qf }

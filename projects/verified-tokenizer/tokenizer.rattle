@@ -1,0 +1,438 @@
+// verified-tokenizer: a byte-level BPE tokenizer whose guarantees
+// are stated as proof-carrying contracts, runtime-checked today
+// with machine proof pending hardware (see Status below).
+//
+// The tokenizer: the base vocabulary is the 256 single bytes (token
+// id b denotes the one-byte sequence [b]). A merge table adds one
+// token per merge: merge i combines two existing tokens (left,
+// right) into token 256 + i, which denotes the concatenation of the
+// two tokens' bytes. `encode` starts from the input's byte ids and
+// repeatedly merges the lowest-rank adjacent pair present until no
+// mergeable pair remains. `decode` concatenates the bytes each id
+// denotes. Because the base vocabulary covers every byte, any byte
+// sequence encodes; merges only shorten the result.
+//
+// The contract, in plain English. Six ensures clauses state what
+// `encode` and `decode` guarantee:
+//
+// 1. Roundtrip: decode(encode(s)) == s for all valid input. At the
+//    byte level: the bytes the encoded ids denote are exactly the
+//    input bytes (`specs.bytes_of merges result ≡ data`), and
+//    `decode` of the canonical encoding returns the input. At the
+//    text level: for text whose UTF-8 bytes are `data`,
+//    decode_text(encode_text(text)) returns the same text.
+// 2. Determinism: encode is a function of the merge table and the
+//    input only — the result is the canonical tokenization
+//    (`specs.canonical_encode`, one ascending pass over merge
+//    ranks). The same input always yields the same ids, and the
+//    merge table itself is a deterministic function of the
+//    training corpus (`train` ≡ `specs.canonical_train`).
+// 3. Vocabulary range: every emitted token id is within the
+//    vocabulary range [0, 256 + number of merges).
+// 4. Decode rejects, never guesses: `decode` returns Err exactly
+//    when some id is outside the vocabulary range, and Ok only
+//    with the exact bytes the ids denote. `decode_text` also
+//    returns Err when those bytes are not valid UTF-8. No
+//    replacement character, no skipped id, no partial result.
+// 5. Empty input: encoding the empty input gives the empty id
+//    sequence, and decoding the empty sequence gives the empty
+//    output.
+// 6. Termination: every function is #[total]. Encode's loop measure
+//    is the current token count: each merge pass merges at least
+//    one pair, so the count strictly decreases and cannot decrease
+//    forever. The length clause (token count never exceeds byte
+//    count) is the same fact stated as a bound.
+//
+// Preconditions (`requires`): the merge table is well formed
+// (`specs.valid_merges`): merge i combines two tokens that already
+// exist at rank i, so every token's bytes are well defined and
+// non-empty. `train` establishes this by construction.
+//
+// Honest failure modes of the design (not of the contract):
+// compression depends on the training corpus. Text unlike the
+// corpus compresses weakly — toward one token per byte — while
+// still roundtripping exactly, because the byte fallback never
+// fails. The tokenizer does no normalization: text is its exact
+// UTF-8 bytes, so a precomposed character and its combining
+// sequence encode differently and each roundtrips to itself. See
+// README.md.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// #[total] for no-panic + termination (the encode loop is bounded
+// by the token-count measure above; the decode scan is bounded by
+// the id count and every table lookup is discharged by the range
+// check in the same iteration, the verified-vec pattern).
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Not yet
+// machine-checked: building Rattle from source needs 32 GiB of
+// memory (see ../../STUDY.md), beyond the machine this was written
+// on. Machine-checking is pending hardware; no proof here is
+// claimed checked. The same contracts run today as runtime checks
+// in ../../demos/tokenizer.py under contractkit. Runtime checking
+// covers the executions tried; it is not proof.
+
+#[derive(Drop)]
+pub struct Merge {
+    // Token 256 + (this merge's rank) denotes the concatenation of
+    // the bytes of `left` and `right`.
+    left: u32,
+    right: u32,
+}
+
+#[derive(Drop)]
+pub enum DecodeError {
+    // An id outside [0, vocab_size). Carries the offending id and
+    // its position so the caller can see exactly what was refused.
+    IdOutOfRange { id: u32, position: usize },
+    // The ids were in range but their bytes are not valid UTF-8.
+    // Only `decode_text` returns this; byte-level `decode` claims
+    // nothing about UTF-8.
+    InvalidUtf8,
+}
+
+// The byte table: entry b < 256 is [b]; entry 256 + i is the
+// concatenation of merge i's component entries. Built by folding
+// the merges in rank order, which is why `valid_merges` (each
+// merge combines tokens that already exist) is the precondition
+// that keeps every lookup in range.
+#[total]
+fn byte_table(merges: &Vec<Merge>) -> Vec<Vec<u8>>
+    requires { specs.valid_merges merges.now }
+    ensures { result ≡ specs.bytes_table merges.now }
+{
+    let mut table: Vec<Vec<u8>> = Vec::new();
+    let mut byte = 0;
+    while byte < 256 {
+        let mut single: Vec<u8> = Vec::new();
+        single.push(byte as u8);
+        table.push(single);
+        byte += 1;
+    }
+    let mut rank = 0;
+    while rank < merges.len() {
+        let m = merges.at(rank);
+        let mut entry: Vec<u8> = Vec::new();
+        let left_bytes = table.at(m.left as usize);
+        let mut i = 0;
+        while i < left_bytes.len() {
+            entry.push(left_bytes.at(i));
+            i += 1;
+        }
+        let right_bytes = table.at(m.right as usize);
+        let mut j = 0;
+        while j < right_bytes.len() {
+            entry.push(right_bytes.at(j));
+            j += 1;
+        }
+        table.push(entry);
+        rank += 1;
+    }
+    table
+}
+
+// Replace every non-overlapping occurrence of (left, right),
+// scanning left to right, with new_id. The ensures clause is the
+// lemma the whole roundtrip rests on: merging does not change the
+// bytes the sequence denotes, because new_id denotes exactly the
+// concatenation of the pair's bytes.
+#[total]
+fn merge_all(merges: &Vec<Merge>, ids: Vec<u32>, left: u32, right: u32, new_id: u32) -> Vec<u32>
+    requires {
+        specs.valid_merges merges.now
+        × specs.valid_ids merges.now ids
+        × new_id < specs.vocab_size merges.now
+        × specs.token_bytes merges.now new_id
+            ≡ specs.token_bytes merges.now left
+              ++ specs.token_bytes merges.now right
+    }
+    ensures {
+        specs.bytes_of merges.now result ≡ specs.bytes_of merges.now ids
+        × specs.valid_ids merges.now result
+        × result ≡ specs.merge_all ids left right new_id
+        × (specs.pair_present ids left right
+             → specs.shorter result ids)
+    }
+{
+    let mut merged: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < ids.len() {
+        if i + 1 < ids.len() && ids.at(i) == left && ids.at(i + 1) == right {
+            merged.push(new_id);
+            i += 2;
+        } else {
+            merged.push(ids.at(i));
+            i += 1;
+        }
+    }
+    merged
+}
+
+// The lowest-rank adjacent pair present in `ids`, as (rank, left,
+// right), or None when no adjacent pair is a merge. Encode's loop
+// merges this pair each pass; the spec's canonical form merges in
+// ascending rank order, and the two agree because a merge only
+// creates pairs of higher rank than itself (proofs/Lib.antt).
+#[total]
+fn lowest_rank_pair(merges: &Vec<Merge>, ids: &Vec<u32>) -> Option<(usize, u32, u32)>
+    ensures { result ≡ specs.lowest_rank_pair merges.now ids.now }
+{
+    let mut best: Option<(usize, u32, u32)> = None;
+    let mut i = 0;
+    while i + 1 < ids.len() {
+        let left = ids.at(i);
+        let right = ids.at(i + 1);
+        let mut rank = 0;
+        while rank < merges.len() {
+            let m = merges.at(rank);
+            if m.left == left && m.right == right {
+                match best {
+                    None => {
+                        best = Some((rank, left, right));
+                    }
+                    Some((best_rank, _, _)) => {
+                        if rank < best_rank {
+                            best = Some((rank, left, right));
+                        }
+                    }
+                }
+            }
+            rank += 1;
+        }
+        i += 1;
+    }
+    best
+}
+
+#[total]
+pub fn encode(merges: &Vec<Merge>, data: Vec<u8>) -> Vec<u32>
+    requires { specs.valid_merges merges.now }
+    ensures {
+        specs.bytes_of merges.now result ≡ data
+        × result ≡ specs.canonical_encode merges.now data
+        × specs.valid_ids merges.now result
+        × (data ≡ [] → result ≡ [])
+        × specs.length_bound result data
+    }
+{
+    let mut ids: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        ids.push(data.at(i) as u32);
+        i += 1;
+    }
+    // Loop measure: ids.len(). Each pass merges at least one pair,
+    // so the count strictly decreases (merge_all's length clause
+    // under pair_present, which lowest_rank_pair's Some result
+    // establishes). The invariant is bytes_of ids ≡ data: true
+    // initially (byte ids denote their bytes) and preserved by
+    // merge_all's ensures clause.
+    loop {
+        match lowest_rank_pair(merges, &ids) {
+            None => {
+                return ids;
+            }
+            Some((rank, left, right)) => {
+                ids = merge_all(merges, ids, left, right, 256 + rank as u32);
+            }
+        }
+    }
+}
+
+#[total]
+pub fn decode(merges: &Vec<Merge>, ids: Vec<u32>) -> Result<Vec<u8>, DecodeError>
+    requires { specs.valid_merges merges.now }
+    ensures {
+        (result ≡ Ok bytes → bytes ≡ specs.bytes_of merges.now ids
+             × specs.valid_ids merges.now ids)
+        × (result is Err _ → ¬ specs.valid_ids merges.now ids)
+        × (∀ data. ids ≡ specs.canonical_encode merges.now data
+             → result ≡ Ok data)
+    }
+{
+    let table = byte_table(merges);
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < ids.len() {
+        let id = ids.at(i);
+        if id >= 256 + merges.len() as u32 {
+            // Refuse before touching the table: an out-of-range id
+            // is an error, never a guess at what it might mean.
+            // The same branch fact (id < vocab_size) discharges the
+            // table lookup below.
+            return Err(DecodeError::IdOutOfRange { id, position: i });
+        }
+        let token = table.at(id as usize);
+        let mut j = 0;
+        while j < token.len() {
+            bytes.push(token.at(j));
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(bytes)
+}
+
+// UTF-8 validity, checked byte by byte against the spec's
+// recursive definition: a lead byte fixes the sequence length and
+// every following byte must be a continuation byte (128..192),
+// with the overlong and range restrictions the spec states. The
+// measure is bytes remaining; every step consumes a whole
+// sequence or returns false.
+#[total]
+fn utf8_check(bytes: &Vec<u8>) -> bool
+    ensures { result ≡ specs.valid_utf8 bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        let lead = bytes.at(i);
+        let width = if lead < 128 {
+            1
+        } else if lead >= 194 && lead < 224 {
+            2
+        } else if lead >= 224 && lead < 240 {
+            3
+        } else if lead >= 240 && lead < 245 {
+            4
+        } else {
+            return false;
+        };
+        if i + width > bytes.len() {
+            return false;
+        }
+        // Second-byte ranges that exclude overlong forms,
+        // surrogates, and values above U+10FFFF (specs/Lib.antt
+        // states the same table).
+        if width == 3 {
+            let second = bytes.at(i + 1);
+            if lead == 224 && second < 160 {
+                return false;
+            }
+            if lead == 237 && second >= 160 {
+                return false;
+            }
+        }
+        if width == 4 {
+            let second = bytes.at(i + 1);
+            if lead == 240 && second < 144 {
+                return false;
+            }
+            if lead == 244 && second >= 144 {
+                return false;
+            }
+        }
+        let mut j = 1;
+        while j < width {
+            let cont = bytes.at(i + j);
+            if cont < 128 || cont >= 192 {
+                return false;
+            }
+            j += 1;
+        }
+        i += width;
+    }
+    true
+}
+
+// Text-level decode: the byte-level result, accepted only when it
+// is valid UTF-8. The Err clause is the "never guesses" half of
+// the contract at the text level: in-range ids whose bytes are not
+// text are refused, not repaired. The unchecked conversion is
+// discharged by utf8_check's branch fact: it runs only on bytes
+// the checker just proved valid.
+#[total]
+pub fn decode_text(merges: &Vec<Merge>, ids: Vec<u32>) -> Result<String, DecodeError>
+    requires { specs.valid_merges merges.now }
+    ensures {
+        (result ≡ Ok text → text.as_bytes() ≡ specs.bytes_of merges.now ids
+             × specs.valid_utf8 (specs.bytes_of merges.now ids))
+        × (result is Err _ → ¬ specs.valid_ids merges.now ids
+             ⊎ ¬ specs.valid_utf8 (specs.bytes_of merges.now ids))
+    }
+{
+    match decode(merges, ids) {
+        Err(error) => Err(error),
+        Ok(bytes) => {
+            if utf8_check(&bytes) {
+                Ok(String::from_utf8_unchecked(bytes))
+            } else {
+                Err(DecodeError::InvalidUtf8)
+            }
+        }
+    }
+}
+
+// The most frequent adjacent pair in `ids`, ties broken by the
+// lexicographically smallest pair, or None when no pair occurs at
+// least twice. The total tie-break is what makes training
+// deterministic.
+#[total]
+fn most_frequent_pair(ids: &Vec<u32>) -> Option<(u32, u32)>
+    ensures { result ≡ specs.most_frequent_pair ids.now }
+{
+    let mut best: Option<(u32, u32)> = None;
+    let mut best_count: usize = 1;
+    let mut i = 0;
+    while i + 1 < ids.len() {
+        let left = ids.at(i);
+        let right = ids.at(i + 1);
+        let mut count: usize = 0;
+        let mut j = 0;
+        while j + 1 < ids.len() {
+            if ids.at(j) == left && ids.at(j + 1) == right {
+                count += 1;
+            }
+            j += 1;
+        }
+        let better = count > best_count
+            || (count == best_count
+                && count >= 2
+                && match best {
+                    None => true,
+                    Some((bl, br)) => left < bl || (left == bl && right < br),
+                });
+        if better {
+            best = Some((left, right));
+            best_count = count;
+        }
+        i += 1;
+    }
+    best
+}
+
+// Learn up to num_merges merges from a corpus: repeatedly merge
+// the most frequent adjacent pair, stopping when no pair occurs
+// at least twice. Determinism is stated as equality with the
+// spec's canonical training fold, so the same corpus always
+// yields the same merge table. Each new merge combines ids
+// already present, which is why the result is well formed.
+#[total]
+pub fn train(corpus: Vec<u8>, num_merges: usize) -> Vec<Merge>
+    ensures {
+        specs.valid_merges result
+        × specs.merges_bound result num_merges
+        × result ≡ specs.canonical_train corpus num_merges
+    }
+{
+    let mut ids: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < corpus.len() {
+        ids.push(corpus.at(i) as u32);
+        i += 1;
+    }
+    let mut merges: Vec<Merge> = Vec::new();
+    let mut step = 0;
+    while step < num_merges {
+        match most_frequent_pair(&ids) {
+            None => {
+                return merges;
+            }
+            Some((left, right)) => {
+                merges.push(Merge { left, right });
+                ids = merge_all(&merges, ids, left, right, 256 + step as u32);
+            }
+        }
+        step += 1;
+    }
+    merges
+}

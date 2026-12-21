@@ -13,6 +13,7 @@ Rattle is a Rust-like language where functions carry `requires`/`ensures` contra
 | [verified-parser](projects/verified-parser/) | Parse after print returns the same expression; the parser always terminates; bad input errors, never misparses. |
 | [verified-kvstore](projects/verified-kvstore/) | Get after put returns the stored value; put and delete touch only their own key; size never exceeds capacity; failed operations change nothing. |
 | [verified-scheduler](projects/verified-scheduler/) | 7 ensures clauses (plus validity preconditions): no two scheduled tasks overlap; every scheduled task meets its deadline and the horizon; unschedulable tasks are reported, never dropped; lower-priority tasks never displace higher ones; the schedule is deterministic. Runtime-checked today; Rattle proof not yet machine-checked (32 GiB hardware pending). |
+| [verified-tokenizer](projects/verified-tokenizer/) | 6 ensures clauses: decode(encode(s)) == s for all valid input; encode is deterministic (the canonical tokenization); every emitted token id is within vocabulary range; decode rejects out-of-range ids (and invalid UTF-8) with an error, never guesses; empty input encodes to empty; encode terminates on all inputs. Runtime-checked today; Rattle proof not yet machine-checked (32 GiB hardware pending). |
 
 Each project carries its Rattle program with `specs/` and `proofs/` beside it, and its README states the contract in plain English, what the proof must show, and its honest status.
 
@@ -31,6 +32,8 @@ python -m contractkit check demos/kvstore.py         # the kvstore contract, hol
 python -m contractkit check demos/kvstore_broken.py  # the same contract, catching a bug
 python -m contractkit check demos/scheduler.py       # the scheduler contract, holding
 python -m contractkit check demos/scheduler_broken.py  # the same contract, catching a bug
+python -m contractkit check demos/tokenizer.py       # the tokenizer contract, holding
+python -m contractkit check demos/tokenizer_broken.py  # the same contract, catching a bug
 ```
 
 Real output from the broken demo (a transfer that credits without debiting — money from nothing):
@@ -52,7 +55,7 @@ Verdict: FAIL — 1 of 1 examples failed
 Note: runtime checking covers the executions tried, not all inputs. This is not a proof.
 ```
 
-The good ledger passes all 5 of its contract examples, including 50 transfers across 5 accounts staying balanced and failed transfers changing nothing. The kvstore passes all 7 of its examples, including 300 mixed put/get/delete operations checked against a plain dict and a full store rejecting new keys while still allowing overwrites; its broken variant (a `put` that replaces the whole mapping and drops every other key) fails on the isolation clause. The scheduler passes all 8 of its examples, including 200 seeded random task sets satisfying all 7 ensures clauses and lower-priority additions never moving a higher-priority task's start; its broken variant (a scheduler that starts every task at time 0) fails on the no-overlap clause, and the test suite checks 300 randomized small task sets against a brute-force subset-enumeration oracle. Tests: `pytest` — 35 passed.
+The good ledger passes all 5 of its contract examples, including 50 transfers across 5 accounts staying balanced and failed transfers changing nothing. The kvstore passes all 7 of its examples, including 300 mixed put/get/delete operations checked against a plain dict and a full store rejecting new keys while still allowing overwrites; its broken variant (a `put` that replaces the whole mapping and drops every other key) fails on the isolation clause. The scheduler passes all 8 of its examples, including 200 seeded random task sets satisfying all 7 ensures clauses and lower-priority additions never moving a higher-priority task's start; its broken variant (a scheduler that starts every task at time 0) fails on the no-overlap clause, and the test suite checks 300 randomized small task sets against a brute-force subset-enumeration oracle. The tokenizer passes all 9 of its examples, including roundtrip on mixed ASCII/Unicode text, decode rejecting out-of-range and invalid-UTF-8 ids, and 200 seeded random byte strings roundtripping with every id in range; its broken variant (a decode that drops the last byte) fails on the roundtrip clause, the test suite checks 300 seeded random byte strings plus an independent single-occurrence-merge oracle, and the default tokenizer's 96 learned merges compress an out-of-corpus English sample to 122 tokens for 244 bytes (0.50). Tests: `pytest` — 52 passed.
 
 ## Quickstart
 
@@ -60,6 +63,7 @@ The good ledger passes all 5 of its contract examples, including 50 transfers ac
 python -m pytest                                     # contractkit tests
 python -m contractkit check demos/ledger.py          # runtime-check the ledger contract
 python -m contractkit check demos/scheduler.py       # runtime-check the scheduler contract
+python -m contractkit check demos/tokenizer.py       # runtime-check the tokenizer contract
 ```
 
 Python 3.11+, standard library only; pytest is the sole dev dependency. The Rattle projects need the Rattle toolchain (see STUDY.md for build requirements).
@@ -69,13 +73,13 @@ Python 3.11+, standard library only; pytest is the sole dev dependency. The Ratt
 - `STUDY.md` — the working knowledge for writing these projects: how to write a contract, how a proof obligation is discharged, what is proved vs trusted, build requirements. Grounded in the Rattle repo, cited throughout.
 - `projects/` — the Rattle projects, each with its own README.
 - `contractkit/` — runtime contract checking in Rattle's style.
-- `demos/` — the ledger, kvstore, and scheduler contracts running today, each with the broken variant the checker catches.
+- `demos/` — the ledger, kvstore, scheduler, and tokenizer contracts running today, each with the broken variant the checker catches.
 
 ## Roadmap
 
-1. Build Rattle when hardware allows (32 GiB RAM); machine-check all five projects and publish the verdicts, including the axioms each proof uses.
+1. Build Rattle when hardware allows (32 GiB RAM); machine-check all six projects and publish the verdicts, including the axioms each proof uses.
 2. Port the ledger demo's remaining cases to real Rattle proofs; grow verified-vec with a verified binary search.
-3. Further verified projects: a verified tokenizer (tokens reassemble to the exact input bytes); extend verified-scheduler with release times under a revised contract.
+3. Further verified projects: extend verified-scheduler with release times under a revised contract; grow verified-tokenizer with special tokens under a revised contract.
 4. Contract generation for LLM-written code: draft `requires`/`ensures` clauses from a function's intent, check them at runtime with contractkit, and promote the survivors to Rattle proofs.
 
 Companion Rattle projects live in [rattlelab](https://github.com/usmanali-hub/rattlelab), the wider Rattle projects collection; verity is the flagship verified-code repo.
