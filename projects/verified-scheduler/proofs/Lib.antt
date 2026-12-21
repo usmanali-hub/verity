@@ -1,0 +1,114 @@
+-- Proof obligations for verified-scheduler, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation below is listed so the pending machine check
+-- has a checklist; none is claimed discharged until AnTT accepts
+-- it. The lemmas marked "handwritten" are the ones arithmetic
+-- tactics alone will not close: they need induction over lists.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_scheduler.crate.needs as needs
+
+-- `before`: the result is the spec's `before` by case split on
+-- the three comparisons; each branch fact is one disjunct of the
+-- definition. Two lemmas about `before` are needed downstream
+-- and are stated here so they are not smuggled in:
+-- - Totality: for tasks a, b with a.id ≢ b.id, exactly one of
+--   `before a b`, `before b a` holds. Case split on priority,
+--   then deadline, then id; arithmetic closes each case.
+-- - Transitivity: `before a b` and `before b c` give
+--   `before a c`. Lexicographic case split; arithmetic closes
+--   each case, but the case tree is wide enough that this is a
+--   handwritten lemma, not a single grind_qf call.
+pub before {𝓁} : needs.before-needs {𝓁}
+
+before = record { returns = λ known. grind_qf }
+
+-- `sort_tasks`: two loops.
+-- - Outer loop invariant: `sorted` is a sorted permutation of
+--   `tasks[0..i]` (counts: count_id sorted id ≡ count_id of the
+--   processed prefix); measure `tasks.len() - i` decreases.
+-- - Inner scan invariant: every entry before `pos` is `before`
+--   the task being inserted; at exit, either pos = length or
+--   the entry at pos is not before the task, which by totality
+--   (ids distinct) means the task is before it. Inserting at pos
+--   therefore keeps `sorted` sorted, using transitivity for the
+--   entries after pos.
+-- - Permutation: `insert` adds exactly one occurrence of the
+--   task's id and no other count changes. That count argument is
+--   an induction over the list (insert_count lemma, handwritten):
+--   count_id (insert t xs) id ≡ count_id xs id + (1 if t.id ≡ id
+--   else 0).
+-- Exit: i = length gives a sorted permutation of all of `tasks`.
+pub sort_tasks {𝓁} : needs.sort_tasks-needs {𝓁}
+
+sort_tasks = record { returns = λ known. grind_qf }
+
+-- `schedule`: the main loop. Invariant at each iteration, with
+-- `ordered[0..i]` the processed prefix:
+-- - cursor ≡ total_duration of the scheduled list, and
+--   cursor ≤ horizon;
+-- - scheduled starts are the cumulative durations in policy
+--   order (each start ≡ scheduled_duration_before for its task
+--   within the processed prefix), so intervals are contiguous
+--   and, durations being positive, pairwise disjoint;
+-- - every scheduled finish ≤ its deadline and ≤ horizon (the
+--   `fits` branch fact at insertion time);
+-- - partition of the processed prefix: scheduled ids plus
+--   unschedulable ids count exactly the processed ids;
+-- - the triple (scheduled, unschedulable, cursor) equals
+--   `canonical_go` run on the processed prefix from (0, [], []).
+--   This is the core invariant: it is preserved by construction
+--   (each branch does exactly what canonical_go's matching branch
+--   does), and at exit it gives
+--   result ≡ canonical_schedule tasks horizon once the sorted
+--   input is identified with sort_spec tasks (uniqueness lemma
+--   below). The invariant's preservation is a list induction in
+--   disguise and is the obligation most likely to need
+--   handwritten lemmas rather than grind_qf alone.
+-- Overflow obligations: `horizon - cursor` is safe by the
+-- invariant cursor ≤ horizon; `deadline - cursor` is safe by
+-- the short-circuit conjunct cursor ≤ deadline; `cursor +
+-- duration` is safe because the fits branch fact gives
+-- duration ≤ horizon - cursor. The program's subtraction form
+-- of the fit test must be shown equal to specs.fits: arithmetic
+-- under the same branch facts.
+-- The seven ensures clauses at exit:
+-- - no_overlap: contiguity plus positive durations gives
+--   strictly increasing starts; disjointness for non-adjacent
+--   pairs follows by transitivity of ≤ along the chain
+--   (handwritten: chain lemma by induction).
+-- - meets_deadlines, within_horizon: the insertion-time fits
+--   facts, carried by the invariant; total_duration ≡ cursor
+--   ≤ horizon.
+-- - partition: the prefix partition at i = length, with
+--   sort_tasks' permutation clause rewriting processed ids to
+--   input ids.
+-- - policy_order_and_admission: starts are cumulative by the
+--   invariant; admission honesty is the branch fact at each
+--   task's consideration point, where the cursor then equals
+--   scheduled_duration_before for that task (later insertions
+--   are all after it in policy order and do not change the
+--   sum). That "later insertions do not change the sum" step
+--   is a filter/total_duration lemma (handwritten).
+-- - priority_prefix: canonical_go on a prefix of the policy
+--   order determines the outcome for tasks in the prefix before
+--   later tasks are folded (fold-prefix lemma, handwritten:
+--   canonical_go (xs ++ ys) state ≡ canonical_go ys
+--   (canonical_go xs state), by induction on xs). Combined
+--   with prefix_upto being exactly the policy-order prefix and
+--   the main invariant, each task's start_in matches its
+--   prefix schedule.
+-- - determinism: sorted-permutation uniqueness (handwritten:
+--   two sorted permutations of a distinct-id list are equal, by
+--   induction using totality — the head of each is the unique
+--   minimal element). Hence sort_spec, and so
+--   canonical_schedule, is permutation-invariant, and
+--   result ≡ canonical_schedule makes `schedule` deterministic
+--   for a given task set and horizon.
+pub schedule {𝓁} : needs.schedule-needs {𝓁}
+
+schedule = record { returns = λ known. grind_qf }

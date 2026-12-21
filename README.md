@@ -2,7 +2,7 @@
 
 Verity: projects in Rattle, Anthropic's proof-carrying language.
 
-Rattle is a Rust-like language where functions carry `requires`/`ensures` contracts that are proved in the AnTT proof assistant, with proofs carried down to the executable's bytes. Anthropic released it as a research preview on 2026-12-17, built for a world where LLMs write most code. verity is a flagship collection of projects written in that style: real programs whose important properties are stated as contracts and proved, not sampled by tests.
+Rattle is a Rust-like language where functions carry `requires`/`ensures` contracts that are proved in the AnTT proof assistant, with proofs carried down to the executable's bytes. Anthropic released it as a research preview on 2026-12-17, built for a world where LLMs write most code. verity is a flagship collection of projects written in that style: real programs whose important properties are stated as contracts — to be proved in the Rattle sense once machine-checking hardware allows (see Status), not merely sampled by tests.
 
 ## Projects
 
@@ -12,8 +12,9 @@ Rattle is a Rust-like language where functions carry `requires`/`ensures` contra
 | [verified-vec](projects/verified-vec/) | Index access is in range by proof; sorted insert keeps the vector sorted and preserves every element. |
 | [verified-parser](projects/verified-parser/) | Parse after print returns the same expression; the parser always terminates; bad input errors, never misparses. |
 | [verified-kvstore](projects/verified-kvstore/) | Get after put returns the stored value; put and delete touch only their own key; size never exceeds capacity; failed operations change nothing. |
+| [verified-scheduler](projects/verified-scheduler/) | 7 ensures clauses (plus validity preconditions): no two scheduled tasks overlap; every scheduled task meets its deadline and the horizon; unschedulable tasks are reported, never dropped; lower-priority tasks never displace higher ones; the schedule is deterministic. Runtime-checked today; Rattle proof not yet machine-checked (32 GiB hardware pending). |
 
-Each project follows the Rattle crate layout (`src/`, `specs/`, `proofs/`) and its README states the contract in plain English, what the proof must show, and its honest status.
+Each project carries its Rattle program with `specs/` and `proofs/` beside it, and its README states the contract in plain English, what the proof must show, and its honest status.
 
 ## Status, stated plainly
 
@@ -28,6 +29,8 @@ python -m contractkit check demos/ledger.py          # the ledger contract, hold
 python -m contractkit check demos/ledger_broken.py   # the same contract, catching a bug
 python -m contractkit check demos/kvstore.py         # the kvstore contract, holding
 python -m contractkit check demos/kvstore_broken.py  # the same contract, catching a bug
+python -m contractkit check demos/scheduler.py       # the scheduler contract, holding
+python -m contractkit check demos/scheduler_broken.py  # the same contract, catching a bug
 ```
 
 Real output from the broken demo (a transfer that credits without debiting — money from nothing):
@@ -49,13 +52,14 @@ Verdict: FAIL — 1 of 1 examples failed
 Note: runtime checking covers the executions tried, not all inputs. This is not a proof.
 ```
 
-The good ledger passes all 5 of its contract examples, including 50 transfers across 5 accounts staying balanced and failed transfers changing nothing. The kvstore passes all 7 of its examples, including 300 mixed put/get/delete operations checked against a plain dict and a full store rejecting new keys while still allowing overwrites; its broken variant (a `put` that replaces the whole mapping and drops every other key) fails on the isolation clause. Tests: `pytest` — 22 passed.
+The good ledger passes all 5 of its contract examples, including 50 transfers across 5 accounts staying balanced and failed transfers changing nothing. The kvstore passes all 7 of its examples, including 300 mixed put/get/delete operations checked against a plain dict and a full store rejecting new keys while still allowing overwrites; its broken variant (a `put` that replaces the whole mapping and drops every other key) fails on the isolation clause. The scheduler passes all 8 of its examples, including 200 seeded random task sets satisfying all 7 ensures clauses and lower-priority additions never moving a higher-priority task's start; its broken variant (a scheduler that starts every task at time 0) fails on the no-overlap clause, and the test suite checks 300 randomized small task sets against a brute-force subset-enumeration oracle. Tests: `pytest` — 35 passed.
 
 ## Quickstart
 
 ```bash
 python -m pytest                                     # contractkit tests
 python -m contractkit check demos/ledger.py          # runtime-check the ledger contract
+python -m contractkit check demos/scheduler.py       # runtime-check the scheduler contract
 ```
 
 Python 3.11+, standard library only; pytest is the sole dev dependency. The Rattle projects need the Rattle toolchain (see STUDY.md for build requirements).
@@ -65,13 +69,13 @@ Python 3.11+, standard library only; pytest is the sole dev dependency. The Ratt
 - `STUDY.md` — the working knowledge for writing these projects: how to write a contract, how a proof obligation is discharged, what is proved vs trusted, build requirements. Grounded in the Rattle repo, cited throughout.
 - `projects/` — the Rattle projects, each with its own README.
 - `contractkit/` — runtime contract checking in Rattle's style.
-- `demos/` — the ledger and kvstore contracts running today, each with the broken variant the checker catches.
+- `demos/` — the ledger, kvstore, and scheduler contracts running today, each with the broken variant the checker catches.
 
 ## Roadmap
 
-1. Build Rattle when hardware allows (32 GiB RAM); machine-check all four projects and publish the verdicts, including the axioms each proof uses.
+1. Build Rattle when hardware allows (32 GiB RAM); machine-check all five projects and publish the verdicts, including the axioms each proof uses.
 2. Port the ledger demo's remaining cases to real Rattle proofs; grow verified-vec with a verified binary search.
-3. Further verified projects: a verified scheduler (no task runs twice; deadlines respected or reported) and a verified tokenizer (tokens reassemble to the exact input bytes).
+3. Further verified projects: a verified tokenizer (tokens reassemble to the exact input bytes); extend verified-scheduler with release times under a revised contract.
 4. Contract generation for LLM-written code: draft `requires`/`ensures` clauses from a function's intent, check them at runtime with contractkit, and promote the survivors to Rattle proofs.
 
 Companion Rattle projects live in [rattlelab](https://github.com/usmanali-hub/rattlelab), the wider Rattle projects collection; verity is the flagship verified-code repo.

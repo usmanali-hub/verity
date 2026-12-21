@@ -1,0 +1,257 @@
+-- Contract vocabulary for verified-scheduler, following the
+-- guide's specs/Lib.antt pattern. Contracts see mathematical
+-- values: task and schedule lists are lists, ids, priorities,
+-- durations, deadlines, and times are natural numbers. Every
+-- definition here is part of the contract a reviewer must check
+-- (see ../../STUDY.md): a wrong `before` or `fits` would make the
+-- checked schedule mean something other than what the README says.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth, filter
+
+-- The policy order: priority descending, then deadline ascending,
+-- then id ascending. On tasks with distinct ids this is a total
+-- order: for any two different tasks exactly one of
+-- `before a b` and `before b a` holds (the totality lemma is
+-- listed in proofs/Lib.antt). Totality plus distinct ids is what
+-- makes the sorted order, and therefore the schedule, independent
+-- of the input order.
+abbrev pub before : Task → Task → Prop
+
+before a b =
+    (a.priority > b.priority)
+    ⊎ (a.priority ≡ b.priority × a.deadline < b.deadline)
+    ⊎ (a.priority ≡ b.priority × a.deadline ≡ b.deadline × a.id < b.id)
+
+abbrev pub task_at : List Task → ℕ → Task
+
+task_at tasks i = nth tasks i
+
+-- Ids are unique, so "the task with this id" is well defined and
+-- the policy order never has to break a tie between two tasks
+-- with the same id.
+abbrev pub distinct_ids : List Task → Prop
+
+distinct_ids tasks =
+    ∀ i j. i < length tasks → j < length tasks → i ≢ j →
+        (task_at tasks i).id ≢ (task_at tasks j).id
+
+-- What a caller must establish: distinct ids and positive
+-- durations. A zero-duration task would make "no overlap" and
+-- "contiguous" degenerate, so it is excluded by precondition
+-- rather than scheduled.
+abbrev pub valid_tasks : List Task → Prop
+
+valid_tasks tasks =
+    distinct_ids tasks
+    × (∀ i. i < length tasks → (task_at tasks i).duration > 0)
+
+abbrev pub sorted : List Task → Prop
+
+sorted tasks =
+    ∀ i j. i < j → j < length tasks →
+        before (task_at tasks i) (task_at tasks j)
+
+-- Permutation via id counts: every id occurs the same number of
+-- times in both lists. With distinct ids, counts are 0 or 1.
+abbrev pub count_id : List Task → ℕ → ℕ
+
+count_id [] id = 0
+
+count_id (t :: rest) id =
+    (if t.id ≡ id then 1 else 0) + count_id rest id
+
+abbrev pub is_permutation : List Task → List Task → Prop
+
+is_permutation a b = ∀ id. count_id a id ≡ count_id b id
+
+-- Spec-level sort (insertion sort as a fold), so
+-- `canonical_schedule` below does not depend on the program's
+-- sort. The proof that the program's sort agrees with this one
+-- goes through sorted-permutation uniqueness, not by unfolding
+-- both sorts (see proofs/Lib.antt).
+abbrev pub insert_task : Task → List Task → List Task
+
+insert_task t [] = [ t ]
+
+insert_task t (x :: rest) =
+    if before t x then t :: x :: rest else x :: insert_task t rest
+
+abbrev pub sort_spec : List Task → List Task
+
+sort_spec [] = []
+
+sort_spec (t :: rest) = insert_task t (sort_spec rest)
+
+-- Field lookup by id, defined by recursion like verified-kvstore's
+-- `lookup_in`. Under distinct_ids at most one entry matches.
+abbrev pub duration_of : List Task → ℕ → ℕ
+
+duration_of [] id = 0
+
+duration_of (t :: rest) id =
+    if t.id ≡ id then t.duration else duration_of rest id
+
+abbrev pub deadline_of : List Task → ℕ → ℕ
+
+deadline_of [] id = 0
+
+deadline_of (t :: rest) id =
+    if t.id ≡ id then t.deadline else deadline_of rest id
+
+-- The empty-list case returns a dummy task to keep the definition
+-- total. It is never observed: every use of `task_of` below is on
+-- an id the partition clause guarantees is present, under
+-- `valid_tasks`.
+abbrev pub task_of : List Task → ℕ → Task
+
+task_of [] id = Task { id = 0, priority = 0, duration = 0, deadline = 0 }
+
+task_of (t :: rest) id =
+    if t.id ≡ id then t else task_of rest id
+
+-- A task fits at machine time `cursor` exactly when it would
+-- finish by both its deadline and the horizon. In the spec these
+-- are natural-number sums and cannot overflow; the program's
+-- subtraction form is to be proved equal to this (proofs/Lib.antt).
+abbrev pub fits : ℕ → Task → ℕ → Prop
+
+fits cursor t horizon =
+    cursor + t.duration ≤ t.deadline
+    × cursor + t.duration ≤ horizon
+
+-- The canonical schedule: fold the policy-ordered tasks, keeping
+-- the machine time. This is the specification `schedule` must
+-- equal; the property clauses below are then also stated
+-- separately so a reviewer can read the guarantees without
+-- unfolding the fold.
+abbrev pub canonical_go : List Task → ℕ → List Scheduled → List ℕ → ℕ → Schedule
+
+canonical_go [] cursor scheduled unschedulable horizon =
+    Schedule { scheduled = scheduled, unschedulable = unschedulable }
+
+canonical_go (t :: rest) cursor scheduled unschedulable horizon =
+    if fits cursor t horizon
+    then canonical_go rest (cursor + t.duration)
+             (scheduled ++ [ Scheduled { id = t.id, start = cursor,
+                                         finish = cursor + t.duration } ])
+             unschedulable horizon
+    else canonical_go rest cursor scheduled
+             (unschedulable ++ [ t.id ]) horizon
+
+abbrev pub canonical_schedule : List Task → ℕ → Schedule
+
+canonical_schedule tasks horizon =
+    canonical_go (sort_spec tasks) 0 [] [] horizon
+
+-- Clause 1: no two scheduled intervals intersect, and each
+-- interval is exactly its task's duration.
+abbrev pub no_overlap : Schedule → List Task → Prop
+
+no_overlap result tasks =
+    (∀ s. s ∈ result.scheduled →
+        s.finish ≡ s.start + duration_of tasks s.id)
+    × (∀ x y. x ∈ result.scheduled → y ∈ result.scheduled → x ≢ y →
+        x.finish ≤ y.start ⊎ y.finish ≤ x.start)
+
+-- Clause 2: every scheduled task finishes by its deadline.
+abbrev pub meets_deadlines : Schedule → List Task → Prop
+
+meets_deadlines result tasks =
+    ∀ s. s ∈ result.scheduled → s.finish ≤ deadline_of tasks s.id
+
+-- Clause 3: every finish is within the horizon and the total
+-- scheduled duration does not exceed it.
+abbrev pub total_duration : List Task → List Scheduled → ℕ
+
+total_duration tasks [] = 0
+
+total_duration tasks (s :: rest) =
+    duration_of tasks s.id + total_duration tasks rest
+
+abbrev pub within_horizon : Schedule → List Task → ℕ → Prop
+
+within_horizon result tasks horizon =
+    (∀ s. s ∈ result.scheduled → s.finish ≤ horizon)
+    × total_duration tasks result.scheduled ≤ horizon
+
+-- Clause 4: scheduled and unschedulable ids partition the input
+-- ids exactly once.
+abbrev pub count_scheduled_id : List Scheduled → ℕ → ℕ
+
+count_scheduled_id [] id = 0
+
+count_scheduled_id (s :: rest) id =
+    (if s.id ≡ id then 1 else 0) + count_scheduled_id rest id
+
+abbrev pub count_plain_id : List ℕ → ℕ → ℕ
+
+count_plain_id [] id = 0
+
+count_plain_id (x :: rest) id =
+    (if x ≡ id then 1 else 0) + count_plain_id rest id
+
+abbrev pub partition : Schedule → List Task → Prop
+
+partition result tasks =
+    ∀ id. count_id tasks id ≡
+        count_scheduled_id result.scheduled id
+        + count_plain_id result.unschedulable id
+
+-- Clause 5: scheduled tasks run contiguously from time 0 in
+-- policy order (each start is the total duration of the scheduled
+-- tasks before it in policy order), and admission is honest: a
+-- task is scheduled exactly when it fits after those earlier
+-- scheduled tasks.
+abbrev pub scheduled_duration_before : Schedule → List Task → Task → ℕ
+
+scheduled_duration_before result tasks t =
+    total_duration tasks
+        (filter (λ s. before (task_of tasks s.id) t) result.scheduled)
+
+abbrev pub policy_order_and_admission : Schedule → List Task → ℕ → Prop
+
+policy_order_and_admission result tasks horizon =
+    (∀ s. s ∈ result.scheduled →
+        s.start ≡ scheduled_duration_before result tasks (task_of tasks s.id))
+    × (∀ t. t ∈ tasks →
+        (count_scheduled_id result.scheduled t.id ≡ 1 →
+            fits (scheduled_duration_before result tasks t) t horizon)
+        × (fits (scheduled_duration_before result tasks t) t horizon →
+            count_scheduled_id result.scheduled t.id ≡ 1))
+
+-- Clause 6: priority non-displacement. The tasks at or before t
+-- in policy order, scheduled on their own, give t the same
+-- admission and the same start as the full input. Later tasks —
+-- in particular every strictly lower-priority task — cannot
+-- change t's outcome.
+abbrev pub prefix_upto : List Task → Task → List Task
+
+prefix_upto tasks t =
+    filter (λ u. before u t ⊎ u.id ≡ t.id) tasks
+
+abbrev pub start_in : Schedule → ℕ → Option ℕ
+
+start_in result id = start_in_go result.scheduled id
+
+abbrev pub start_in_go : List Scheduled → ℕ → Option ℕ
+
+start_in_go [] id = None
+
+start_in_go (s :: rest) id =
+    if s.id ≡ id then Some s.start else start_in_go rest id
+
+abbrev pub priority_prefix : Schedule → List Task → ℕ → Prop
+
+priority_prefix result tasks horizon =
+    ∀ t. t ∈ tasks →
+        start_in result t.id ≡
+            start_in (canonical_schedule (prefix_upto tasks t) horizon) t.id
+
+-- Clause 7 (determinism) is the ensures clause
+-- `result ≡ canonical_schedule tasks horizon` together with the
+-- permutation-invariance lemma for `canonical_schedule` stated in
+-- proofs/Lib.antt: `sort_spec` of any permutation of a
+-- distinct-id list is the same list, because a sorted list is the
+-- unique sorted permutation under a total order.

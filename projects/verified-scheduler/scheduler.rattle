@@ -1,0 +1,183 @@
+// verified-scheduler: a single-machine task scheduler whose
+// guarantees are stated as proof-carrying contracts, runtime-
+// checked today with machine proof pending hardware (see Status
+// below).
+//
+// The contract, in plain English. Every task is available at time 0
+// and runs without preemption on one machine. The policy is
+// priority-first: tasks are considered in order of priority
+// descending, then deadline ascending, then id ascending; a task is
+// scheduled at the current machine time if it would finish by both
+// its deadline and the horizon, and is otherwise reported
+// unschedulable (later tasks are still considered; a rejected task
+// consumes no time). Seven ensures clauses state what `schedule`
+// guarantees:
+//
+// 1. No overlap: no two scheduled tasks' intervals intersect.
+// 2. Deadlines: every scheduled task finishes by its deadline.
+// 3. Horizon: every scheduled task finishes by the horizon, and the
+//    total scheduled duration does not exceed the horizon.
+// 4. Complete reporting: scheduled and unschedulable ids partition
+//    the input ids exactly once. No task is silently dropped,
+//    invented, or scheduled twice.
+// 5. Policy order and honest admission: scheduled tasks run
+//    contiguously from time 0 in policy order, and every
+//    unschedulable task genuinely did not fit after the scheduled
+//    tasks that precede it in policy order.
+// 6. Priority non-displacement: each task's admission and start
+//    depend only on tasks at or before it in policy order. Adding a
+//    lower-priority task later never changes a higher-priority
+//    task's admission or start time.
+// 7. Determinism: the result is the canonical function of the task
+//    set and horizon (`specs.canonical_schedule`). Any permutation
+//    of the same input tasks gives the identical schedule, because
+//    the policy order is total (ids are distinct) and the fold over
+//    it is fixed.
+//
+// Preconditions (`requires`): task ids are distinct and every
+// duration is positive. Priorities, deadlines, and the horizon are
+// naturals, so non-negativity comes from the types.
+//
+// Honest failure mode of the policy (not of the contract): priority
+// order is deadline-inefficient across priorities. A high-priority
+// task with a late deadline runs before a lower-priority task with
+// an early deadline and can make the latter unschedulable even when
+// swapping them would fit both. The policy chooses priority;
+// urgency belongs in the priority field. See README.md.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// #[total] for no-panic + termination (both loops are bounded by
+// the task count; every `at` call is discharged by the loop guard,
+// the verified-vec pattern; the fit test is written so the
+// addition `cursor + duration` is only formed under a branch fact
+// that bounds it by the horizon, discharging the overflow
+// obligation).
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Not yet
+// machine-checked: building Rattle from source needs 32 GiB of
+// memory (see ../../STUDY.md), beyond the machine this was written
+// on. Machine-checking is pending hardware; no proof here is
+// claimed checked. The same contracts run today as runtime checks
+// in ../../demos/scheduler.py under contractkit. Runtime checking
+// covers the executions tried; it is not proof.
+
+#[derive(Drop)]
+pub struct Task {
+    id: u32,
+    // Higher priority is considered (and runs) earlier.
+    priority: u32,
+    duration: u64,
+    // Absolute time by which the task must finish.
+    deadline: u64,
+}
+
+#[derive(Drop)]
+pub struct Scheduled {
+    id: u32,
+    start: u64,
+    finish: u64,
+}
+
+#[derive(Drop)]
+pub struct Schedule {
+    // In policy order, which is also start-time order.
+    scheduled: Vec<Scheduled>,
+    // In policy order.
+    unschedulable: Vec<u32>,
+}
+
+// The policy order, as a function: `before a b` holds exactly when
+// a is considered before b. Total on tasks with distinct ids, which
+// is what makes the schedule independent of input order.
+#[total]
+fn before(a: &Task, b: &Task) -> bool
+    ensures { result ≡ specs.before a.now b.now }
+{
+    if a.priority != b.priority {
+        a.priority > b.priority
+    } else if a.deadline != b.deadline {
+        a.deadline < b.deadline
+    } else {
+        a.id < b.id
+    }
+}
+
+// Insertion sort by policy order. The ensures clause is the two
+// facts the scheduler needs: nothing is lost or invented
+// (permutation) and the output is in policy order (sorted).
+#[total]
+fn sort_tasks(tasks: Vec<Task>) -> Vec<Task>
+    requires { specs.distinct_ids tasks }
+    ensures {
+        specs.is_permutation result tasks
+        × specs.sorted result
+    }
+{
+    let mut sorted: Vec<Task> = Vec::new();
+    let mut i = 0;
+    while i < tasks.len() {
+        let t = tasks.at(i);
+        let task = Task {
+            id: t.id,
+            priority: t.priority,
+            duration: t.duration,
+            deadline: t.deadline,
+        };
+        let mut pos = 0;
+        while pos < sorted.len() && before(sorted.at(pos), &task) {
+            pos += 1;
+        }
+        sorted.insert(pos, task);
+        i += 1;
+    }
+    sorted
+}
+
+#[total]
+pub fn schedule(tasks: Vec<Task>, horizon: u64) -> Schedule
+    requires { specs.valid_tasks tasks }
+    ensures {
+        specs.no_overlap result tasks
+        × specs.meets_deadlines result tasks
+        × specs.within_horizon result tasks horizon
+        × specs.partition result tasks
+        × specs.policy_order_and_admission result tasks horizon
+        × specs.priority_prefix result tasks horizon
+        × result ≡ specs.canonical_schedule tasks horizon
+    }
+{
+    let ordered = sort_tasks(tasks);
+    let mut scheduled: Vec<Scheduled> = Vec::new();
+    let mut unschedulable: Vec<u32> = Vec::new();
+    let mut cursor: u64 = 0;
+    let mut i = 0;
+    while i < ordered.len() {
+        let t = ordered.at(i);
+        let id = t.id;
+        let duration = t.duration;
+        let deadline = t.deadline;
+        // Fit test without forming a sum that could overflow: the
+        // subtractions are guarded by the conjuncts before them,
+        // and `cursor ≤ horizon` is a loop invariant, so
+        // `horizon - cursor` never underflows. When `fits` holds,
+        // `cursor + duration ≤ horizon`, which discharges the
+        // overflow obligation on the addition below.
+        let fits = cursor <= horizon
+            && duration <= horizon - cursor
+            && cursor <= deadline
+            && duration <= deadline - cursor;
+        if fits {
+            scheduled.push(Scheduled {
+                id,
+                start: cursor,
+                finish: cursor + duration,
+            });
+            cursor += duration;
+        } else {
+            unschedulable.push(id);
+        }
+        i += 1;
+    }
+    Schedule { scheduled, unschedulable }
+}
