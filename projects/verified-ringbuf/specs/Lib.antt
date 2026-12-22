@@ -1,0 +1,123 @@
+-- Contract vocabulary for verified-ringbuf, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values: the
+-- slot list is a list of options, indices, counts, and values are
+-- natural numbers. Every definition here is part of the contract
+-- a reviewer must check (see ../../STUDY.md): a wrong `contents`
+-- would make the FIFO clauses mean something other than what the
+-- README says.
+--
+-- Clause map (ringbuf.rattle ensures -> definitions below):
+-- 1. Bounds/invariant: `well_formed`, `size`, `capacity`.
+-- 2. FIFO order: `contents` and the append/cons transition
+--    clauses on push/pop.
+-- 3. Push success exactly when not full: the Ok clause over
+--    `size`/`capacity`.
+-- 4. Push on full rejected, unchanged: the Err clause,
+--    `self.new == self.old` at `size == capacity`.
+-- 5. Pop empty/non-empty: the None/Some clauses over `contents`.
+-- 6. Peek/snapshot observe: `peek`, and snapshot's
+--    `result == contents`.
+-- 7. Wraparound transparency: every clause is over `contents`,
+--    which is defined through `advance` from head; the
+--    representation-independence lemma is in proofs/Lib.antt.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth
+
+-- One step around the ring. In the spec these are natural
+-- numbers and cannot overflow; the program's branch form is the
+-- same definition.
+abbrev pub next_index : ℕ → ℕ → ℕ
+
+next_index index capacity =
+    if index + 1 ≡ capacity then 0 else index + 1
+
+-- `steps` steps around the ring from `index`. Structural
+-- recursion on steps: advance i 0 cap is i, and each further step
+-- is one next_index. Tail being `advance head count capacity` is
+-- the geometric half of the invariant.
+abbrev pub advance : ℕ → ℕ → ℕ → ℕ
+
+advance index 0 capacity = index
+
+advance index (steps + 1) capacity =
+    advance (next_index index capacity) steps capacity
+
+abbrev pub slot_at : RingBuf → ℕ → Option ℕ
+
+slot_at buf index = nth buf.slots index
+
+abbrev pub is_some : Option ℕ → Prop
+
+is_some slot =
+    match slot with
+    | Some _ => True
+    | None => False
+
+-- The value in a slot, with a dummy 0 for an empty slot. The
+-- dummy is never observed: `contents` only reads the count slots
+-- from head, and well_formed says those are all Some. The dummy
+-- exists to keep the definition total, like verified-scheduler's
+-- task_of.
+abbrev pub value_at : RingBuf → ℕ → ℕ
+
+value_at buf index =
+    match slot_at buf index with
+    | Some value => value
+    | None => 0
+
+-- The observable queue, read from head: `remaining` slots,
+-- wrapping with next_index. This is the definition every FIFO
+-- clause is about. Recursion on remaining, generalizing index,
+-- which is the shape the append/pop lemmas induct on
+-- (proofs/Lib.antt).
+abbrev pub contents_go : RingBuf → ℕ → ℕ → List ℕ
+
+contents_go buf index 0 = []
+
+contents_go buf index (remaining + 1) =
+    value_at buf index
+        :: contents_go buf (next_index index buf.capacity) remaining
+
+abbrev pub contents : RingBuf → List ℕ
+
+contents buf = contents_go buf buf.head buf.count
+
+abbrev pub size : RingBuf → ℕ
+
+size buf = buf.count
+
+abbrev pub capacity : RingBuf → ℕ
+
+capacity buf = buf.capacity
+
+abbrev pub peek : RingBuf → Option ℕ
+
+peek buf =
+    match contents buf with
+    | [] => None
+    | oldest :: _ => Some oldest
+
+-- The ghost invariant every RingBuf carries: positive capacity,
+-- one slot per unit of capacity, head and tail in range, count
+-- within capacity, tail exactly count steps ahead of head, the
+-- count slots from head live (Some), and every remaining slot
+-- dead (None). `new` establishes it; `push` and `pop` preserve
+-- it; slot accesses rely on it. Reviewing this definition is
+-- part of reviewing the contract (see ../../STUDY.md): without
+-- the live/dead clauses, `contents` could read a hole and the
+-- FIFO clauses would be about dummy zeros.
+abbrev pub well_formed : RingBuf → Prop
+
+well_formed buf =
+    0 < buf.capacity
+    × length buf.slots ≡ buf.capacity
+    × buf.head < buf.capacity
+    × buf.tail < buf.capacity
+    × buf.count ≤ buf.capacity
+    × buf.tail ≡ advance buf.head buf.count buf.capacity
+    × (∀ offset. offset < buf.count →
+          is_some (slot_at buf (advance buf.head offset buf.capacity)))
+    × (∀ offset. buf.count ≤ offset → offset < buf.capacity →
+          slot_at buf (advance buf.head offset buf.capacity) ≡ None)

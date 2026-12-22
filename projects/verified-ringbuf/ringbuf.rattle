@@ -1,0 +1,264 @@
+// verified-ringbuf: a fixed-capacity ring buffer whose guarantees
+// are stated as proof-carrying contracts, runtime-checked today
+// with machine proof pending hardware (see Status below).
+//
+// The buffer: a ring of `capacity` slots with head (oldest value),
+// tail (next write position), and count (values held). Semantics
+// are reject-on-full: `push` into a full buffer fails and changes
+// nothing. It never overwrites the oldest value and never silently
+// drops anything; the caller decides what a rejection means.
+//
+// The contract, in plain English. Seven clauses state what the
+// operations guarantee, all of them over the observable contents
+// (`specs.contents`: `count` slots read from head, wrapping around
+// the ring), never over raw slot positions:
+//
+// 1. Bounds and invariant: 0 <= size <= capacity always, capacity
+//    never changes, head and tail stay in range with tail exactly
+//    `size` steps ahead of head around the ring, live slots hold
+//    values, and dead slots hold nothing (`specs.well_formed`,
+//    the type's ghost invariant).
+// 2. FIFO order: the contents are a queue. `push` appends at the
+//    back (contents become old contents ++ [value]); `pop`
+//    removes from the front (old contents are value :: new
+//    contents). Oldest out first, always.
+// 3. Push succeeds exactly when the buffer is not full, and then
+//    the size grows by one.
+// 4. Push on full is rejected with `Err(Full)` and changes
+//    nothing: no overwrite of the oldest value, no other value
+//    moved, no state change at all.
+// 5. Pop on empty returns `None` and changes nothing; pop on
+//    non-empty returns the oldest value and the size drops by
+//    one.
+// 6. `peek` and `snapshot` observe without mutating: peek is the
+//    oldest value (`None` when empty), snapshot is the contents
+//    in FIFO order. Both take `&self`, so non-mutation is also
+//    the borrow checker's business.
+// 7. Wraparound transparency: because clauses 2-5 are stated over
+//    `specs.contents` rather than slot indices, the observable
+//    behaviour depends only on the operation sequence, never on
+//    where head sits in the ring or how many times it has
+//    wrapped. The representation-independence lemma this rests on
+//    is stated in proofs/Lib.antt.
+//
+// Preconditions (`requires`): capacity is positive (`new`).
+// Values are `u64`, so the value range comes from the type.
+// Every function is `#[total]`: push/pop/peek are a constant
+// number of slot operations, and the two loops (`new`,
+// `snapshot`) are bounded by capacity and size.
+//
+// Honest failure mode of the design (not of the contract):
+// reject-on-full pushes backpressure onto the caller. A caller
+// that ignores the `Err` loses the value it tried to push — by
+// its own choice, in the open, not by the buffer silently
+// overwriting something older. Callers who want overwrite-oldest
+// want a different contract; this one deliberately does not
+// claim it. See README.md.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination (every
+// `at`/`at_mut` call is discharged by the well_formed invariant:
+// head and tail are below capacity, which is the slot count).
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Not yet
+// machine-checked: building Rattle from source needs 32 GiB of
+// memory (see ../../STUDY.md), beyond the machine this was written
+// on. Machine-checking is pending hardware; no proof here is
+// claimed checked. The same contracts run today as runtime checks
+// in ../../demos/ringbuf.py under contractkit. Runtime checking
+// covers the executions tried; it is not proof.
+
+#[derive(Drop)]
+pub enum RingError {
+    // A push into a full buffer. Carries the capacity so the
+    // caller can see the bound it hit. The buffer is unchanged.
+    Full { capacity: usize },
+}
+
+// Ghost invariant (stated in specs/Lib.antt as `well_formed`):
+// capacity is positive, the slot count equals capacity, head and
+// tail are in range, count is within capacity, tail is exactly
+// count steps ahead of head around the ring, the count slots from
+// head hold values, and every other slot holds nothing. `new`
+// establishes it; `push` and `pop` preserve it; every operation
+// relies on it to discharge its slot accesses.
+#[derive(Drop)]
+pub struct RingBuf {
+    slots: Vec<Option<u64>>,
+    // Slot of the oldest value (when count > 0).
+    head: usize,
+    // Slot the next successful push writes to.
+    tail: usize,
+    count: usize,
+    capacity: usize,
+}
+
+// One step around the ring, wrapping at capacity. Written as a
+// branch rather than a modulo so the only obligation is the
+// precondition; `index + 1` cannot overflow because
+// index < capacity <= usize::MAX.
+#[total]
+fn next_index(index: usize, capacity: usize) -> usize
+    requires { 0 < capacity × index < capacity }
+    ensures {
+        result ≡ specs.next_index index capacity
+        × result < capacity
+    }
+{
+    if index + 1 == capacity {
+        0
+    } else {
+        index + 1
+    }
+}
+
+impl RingBuf {
+    #[total]
+    pub fn new(capacity: usize) -> RingBuf
+        requires { 0 < capacity }
+        ensures {
+            specs.contents result ≡ []
+            × specs.size result ≡ 0
+            × specs.capacity result ≡ capacity
+            × specs.well_formed result
+        }
+    {
+        let mut slots: Vec<Option<u64>> = Vec::new();
+        let mut i = 0;
+        while i < capacity {
+            slots.push(None);
+            i += 1;
+        }
+        RingBuf {
+            slots,
+            head: 0,
+            tail: 0,
+            count: 0,
+            capacity,
+        }
+    }
+
+    #[total]
+    pub fn push(&mut self, value: u64) -> Result<(), RingError>
+        ensures {
+            (result ≡ Ok () →
+                 specs.size self.old < specs.capacity self.old
+                 × specs.contents self.new
+                     ≡ specs.contents self.old ++ [ value ]
+                 × specs.size self.new ≡ specs.size self.old + 1)
+            × ((result is Err _) →
+                 specs.size self.old ≡ specs.capacity self.old
+                 × self.new ≡ self.old)
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.size self.new ≤ specs.capacity self.new
+            × specs.well_formed self.new
+        }
+    {
+        if self.count == self.capacity {
+            // Full: reject before any mutation, so the buffer is
+            // unchanged and the oldest value is not overwritten.
+            return Err(RingError::Full {
+                capacity: self.capacity,
+            });
+        }
+        // Tail is a dead slot (well_formed: it is count steps from
+        // head, and count < capacity here), so this write touches
+        // no live value.
+        *self.slots.at_mut(self.tail) = Some(value);
+        self.tail = next_index(self.tail, self.capacity);
+        self.count += 1;
+        Ok(())
+    }
+
+    #[total]
+    pub fn pop(&mut self) -> Option<u64>
+        ensures {
+            (result ≡ None →
+                 specs.size self.old ≡ 0
+                 × self.new ≡ self.old)
+            × (∀ v. result ≡ Some v →
+                 specs.contents self.old ≡ v :: specs.contents self.new
+                 × specs.size self.new + 1 ≡ specs.size self.old)
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.size self.new ≤ specs.capacity self.new
+            × specs.well_formed self.new
+        }
+    {
+        if self.count == 0 {
+            return None;
+        }
+        let value = self.slots.at(self.head);
+        *self.slots.at_mut(self.head) = None;
+        self.head = next_index(self.head, self.capacity);
+        self.count -= 1;
+        value
+    }
+
+    #[total]
+    pub fn peek(&self) -> Option<u64>
+        ensures { result ≡ specs.peek self.now }
+    {
+        if self.count == 0 {
+            None
+        } else {
+            self.slots.at(self.head)
+        }
+    }
+
+    #[total]
+    pub fn snapshot(&self) -> Vec<u64>
+        ensures { result ≡ specs.contents self.now }
+    {
+        let mut out: Vec<u64> = Vec::new();
+        let mut index = self.head;
+        let mut offset = 0;
+        while offset < self.count {
+            // The None arm is unreachable under well_formed (the
+            // count slots from head are live); the proof carries
+            // that fact, the code simply does not invent a value.
+            match self.slots.at(index) {
+                Some(value) => {
+                    out.push(value);
+                }
+                None => {}
+            }
+            index = next_index(index, self.capacity);
+            offset += 1;
+        }
+        out
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures {
+            result ≡ specs.size self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        self.count
+    }
+
+    #[total]
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ specs.capacity self.now }
+    {
+        self.capacity
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ (specs.size self.now ≡ 0) }
+    {
+        self.count == 0
+    }
+
+    #[total]
+    pub fn is_full(&self) -> bool
+        ensures {
+            result ≡ (specs.size self.now ≡ specs.capacity self.now)
+        }
+    {
+        self.count == self.capacity
+    }
+}

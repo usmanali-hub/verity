@@ -1,0 +1,158 @@
+-- Proof obligations for verified-ringbuf, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation below is listed so the pending machine check
+-- has a checklist; none is claimed discharged until AnTT accepts
+-- it. The lemmas marked "handwritten" are the ones arithmetic
+-- tactics alone will not close: they need induction over the
+-- step count, generalizing the ring position.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_ringbuf.crate.needs as needs
+
+-- Shared lemmas about the ring geometry. Stated here so they are
+-- not smuggled into the per-function obligations:
+-- - advance_next (handwritten, induction on steps):
+--   advance i (n + 1) cap
+--     == next_index (advance i n cap) cap,
+--   for 0 < cap and i < cap. The definition recurses by moving
+--   the start; this lemma is the same walk described from the
+--   end, and push's tail update needs exactly this form.
+-- - advance_in_range (induction on steps): i < cap and 0 < cap
+--   give advance i n cap < cap for every n. This discharges
+--   every at/at_mut precondition together with well_formed.
+-- - advance_distinct (handwritten, the cycle lemma): for
+--   a < b < cap, advance head a cap /= advance head b cap. One
+--   full turn returns to the start (advance head cap cap ==
+--   head) and no shorter positive turn does. This is what makes
+--   live and dead slots disjoint sets of positions: writing the
+--   dead slot at offset count cannot touch a live slot at a
+--   smaller offset, and clearing head cannot touch the slots
+--   the remaining contents are read from.
+-- - contents_length (induction on count, generalizing index):
+--   under well_formed, length (contents buf) == size buf, so
+--   the size clauses and the contents clauses agree.
+-- - contents_append_at_tail (handwritten, induction on count,
+--   generalizing head): if count < capacity and the slot at
+--   advance head count capacity is set to Some v, with head,
+--   capacity, and every other slot unchanged, then the new
+--   contents are the old contents ++ [v]. The induction follows
+--   contents_go's recursion; advance_distinct keeps the written
+--   slot out of the old window at each step. This is the core
+--   FIFO obligation for push.
+-- - contents_pop_head: for count > 0, contents unfolds to
+--   value_at head :: contents_go (next_index head capacity)
+--   (count - 1) by definition, and clearing the head slot does
+--   not change that tail list because its positions are
+--   advance head (offset + 1) for offset < count - 1, all
+--   distinct from head by advance_distinct.
+-- - representation_independence (clause 7): two well_formed
+--   buffers with equal capacity and equal contents give the
+--   same push/pop/peek/snapshot results and equal new contents.
+--   Follows from the transition clauses being stated over
+--   contents alone; the only work is checking no clause smuggles
+--   in a slot position. Wraparound transparency is this lemma
+--   applied to one buffer at two head positions.
+
+-- `next_index`: case split on index + 1 == capacity. The result
+-- is the spec's next_index by definition, and in range because
+-- index < capacity bounds the else branch and 0 < capacity
+-- bounds the wrap branch. No overflow: index + 1 <= capacity.
+pub next_index {𝓁} : needs.next_index-needs {𝓁}
+
+next_index = record { returns = λ known. grind_qf }
+
+-- `new`: loop invariant — after i iterations the slot list is i
+-- copies of None, so its length is i; measure capacity - i
+-- decreases. At exit length == capacity, head == tail == 0 is
+-- advance 0 0 capacity, contents is contents_go at count 0,
+-- the live clause is vacuous, and every offset in
+-- [0, capacity) reads a None slot. All goals close by unfolding
+-- the specs definitions plus the loop invariant.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `push`: two branch families.
+-- - Full (count == capacity): the return precedes any mutation,
+--   so self.new == self.old by construction, and the size fact
+--   is the branch fact. Reject-on-full, no overwrite, is this
+--   branch and nothing else.
+-- - Not full: the write lands at tail, which well_formed puts
+--   at advance head count capacity — a dead slot by the
+--   invariant's dead clause at offset count, so no live value
+--   is overwritten (advance_distinct). contents_append_at_tail
+--   gives contents new == contents old ++ [value]. The new tail
+--   is next_index of the old tail, which advance_next rewrites
+--   to advance head (count + 1) capacity, restoring the geometry
+--   clause. Live/dead clauses shift by the same offset argument:
+--   offsets below count are untouched slots, offset count is the
+--   new Some, offsets above count were dead and stay dead.
+--   Size and capacity clauses are arithmetic.
+pub push {𝓁} : needs.push-needs {𝓁}
+
+push = record { returns = λ known. grind_qf }
+
+-- `pop`: two branch families.
+-- - Empty (count == 0): no mutation; result None and the buffer
+--   is unchanged by construction.
+-- - Non-empty: the value read is value_at head, which
+--   contents_pop_head puts at the front of the old contents.
+--   Clearing head and advancing it makes the new contents
+--   exactly that tail list; the cleared slot becomes the dead
+--   slot at offset count - 1 from the new head (advance
+--   arithmetic: advance (next_index head) (count - 1) is the
+--   old head position by advance_next and the full-turn fact
+--   when count == capacity). Tail is unchanged and must be
+--   re-expressed as advance new_head (count - 1) capacity:
+--   advance_next again, since advance head count ==
+--   next_index (advance (next_index head) (count - 1)) under
+--   count > 0. Live/dead clauses shift down by one offset.
+pub pop {𝓁} : needs.pop-needs {𝓁}
+
+pop = record { returns = λ known. grind_qf }
+
+-- `peek`: empty case is contents == [] (count 0 unfolds
+-- contents_go), so specs.peek is None. Non-empty case:
+-- contents unfolds to value_at head :: rest, specs.peek is
+-- Some (value_at head), and the live clause at offset 0 says
+-- the head slot is Some, so value_at head is the stored value
+-- the program returns. &self, so nothing changes.
+pub peek {𝓁} : needs.peek-needs {𝓁}
+
+peek = record { returns = λ known. grind_qf }
+
+-- `snapshot`: loop invariant — after `offset` iterations, out
+-- holds the first `offset` values of contents (contents_go from
+-- head for offset steps) and index is advance head offset
+-- capacity; measure count - offset decreases. The None arm is
+-- unreachable: offset < count puts index at a live slot by
+-- well_formed, so the match always takes the Some arm, which is
+-- the one non-arithmetic step (the invariant must carry the
+-- live fact to the match). At exit offset == count and out is
+-- contents by the invariant. &self, so nothing changes.
+pub snapshot {𝓁} : needs.snapshot-needs {𝓁}
+
+snapshot = record { returns = λ known. grind_qf }
+
+-- `size`, `capacity`, `is_empty`, `is_full`: the results are the
+-- spec definitions unfolded; the size bound is the count clause
+-- of well_formed. Arithmetic once the definitions are open.
+pub size {𝓁} : needs.size-needs {𝓁}
+
+size = record { returns = λ known. grind_qf }
+
+pub capacity {𝓁} : needs.capacity-needs {𝓁}
+
+capacity = record { returns = λ known. grind_qf }
+
+pub is_empty {𝓁} : needs.is_empty-needs {𝓁}
+
+is_empty = record { returns = λ known. grind_qf }
+
+pub is_full {𝓁} : needs.is_full-needs {𝓁}
+
+is_full = record { returns = λ known. grind_qf }
