@@ -16,6 +16,8 @@ Rattle is a Rust-like language where functions carry `requires`/`ensures` contra
 | [verified-tokenizer](projects/verified-tokenizer/) | 6 ensures clauses: decode(encode(s)) == s for all valid input; encode is deterministic (the canonical tokenization); every emitted token id is within vocabulary range; decode rejects out-of-range ids (and invalid UTF-8) with an error, never guesses; empty input encodes to empty; encode terminates on all inputs. Runtime-checked today; Rattle proof not yet machine-checked (32 GiB hardware pending). |
 | [verified-ringbuf](projects/verified-ringbuf/) | 7 clauses: 0 <= size <= capacity with the ring invariant; FIFO contents (push appends, pop returns the oldest); push succeeds exactly when not full; push on full is rejected and changes nothing (no overwrite); pop on empty returns None and changes nothing; peek/snapshot observe without mutating; wraparound is transparent. Runtime-checked today; Rattle proof not yet machine-checked (32 GiB hardware pending). |
 
+| [verified-rate-limiter](projects/verified-rate-limiter/) | 8 clauses: capacity > 0 and refill rate >= 0 fixed, 0 <= tokens <= capacity always, starts full; refill is exact and capped at capacity (excess discarded, not banked) and monotonic in time; time never goes backwards (precondition, not clamped); try_acquire(n) succeeds iff tokens >= n and then tokens drop by exactly n, a failed acquire changes nothing, n > capacity can never succeed, acquire(0) always succeeds; available(now) observes without mutating. All-integer arithmetic so every clause is exact. Runtime-checked today; Rattle proof not yet machine-checked (32 GiB hardware pending). |
+
 Each project carries its Rattle program with `specs/` and `proofs/` beside it, and its README states the contract in plain English, what the proof must show, and its honest status.
 
 ## Status, stated plainly
@@ -37,6 +39,8 @@ python -m contractkit check demos/tokenizer.py       # the tokenizer contract, h
 python -m contractkit check demos/tokenizer_broken.py  # the same contract, catching a bug
 python -m contractkit check demos/ringbuf.py          # the ring buffer contract, holding
 python -m contractkit check demos/ringbuf_broken.py   # the same contract, catching a bug
+python -m contractkit check demos/rate_limiter.py          # the rate limiter contract, holding
+python -m contractkit check demos/rate_limiter_broken.py   # the same contract, catching a bug
 ```
 
 Real output from the broken demo (a transfer that credits without debiting — money from nothing):
@@ -58,7 +62,7 @@ Verdict: FAIL — 1 of 1 examples failed
 Note: runtime checking covers the executions tried, not all inputs. This is not a proof.
 ```
 
-The good ledger passes all 5 of its contract examples, including 50 transfers across 5 accounts staying balanced and failed transfers changing nothing. The kvstore passes all 7 of its examples, including 300 mixed put/get/delete operations checked against a plain dict and a full store rejecting new keys while still allowing overwrites; its broken variant (a `put` that replaces the whole mapping and drops every other key) fails on the isolation clause. The scheduler passes all 8 of its examples, including 200 seeded random task sets satisfying all 7 ensures clauses and lower-priority additions never moving a higher-priority task's start; its broken variant (a scheduler that starts every task at time 0) fails on the no-overlap clause, and the test suite checks 300 randomized small task sets against a brute-force subset-enumeration oracle. The tokenizer passes all 9 of its examples, including roundtrip on mixed ASCII/Unicode text, decode rejecting out-of-range and invalid-UTF-8 ids, and 200 seeded random byte strings roundtripping with every id in range; its broken variant (a decode that drops the last byte) fails on the roundtrip clause, the test suite checks 300 seeded random byte strings plus an independent single-occurrence-merge oracle, and the default tokenizer's 96 learned merges compress an out-of-corpus English sample to 122 tokens for 244 bytes (0.50). The ring buffer passes all 9 of its examples, including 2,000 seeded random operations at capacity 7 checked against a `collections.deque` oracle after every operation and push-on-full rejection leaving the contents untouched; its broken variant (an off-by-one wraparound modulus, `capacity - 1` instead of `capacity`) fails on the FIFO contents clause, and the test suite runs 10,000 seeded random operations across capacities 1, 2, 3, 7, and 16 against the deque oracle. Tests: `pytest` — 65 passed.
+The good ledger passes all 5 of its contract examples, including 50 transfers across 5 accounts staying balanced and failed transfers changing nothing. The kvstore passes all 7 of its examples, including 300 mixed put/get/delete operations checked against a plain dict and a full store rejecting new keys while still allowing overwrites; its broken variant (a `put` that replaces the whole mapping and drops every other key) fails on the isolation clause. The scheduler passes all 8 of its examples, including 200 seeded random task sets satisfying all 7 ensures clauses and lower-priority additions never moving a higher-priority task's start; its broken variant (a scheduler that starts every task at time 0) fails on the no-overlap clause, and the test suite checks 300 randomized small task sets against a brute-force subset-enumeration oracle. The tokenizer passes all 9 of its examples, including roundtrip on mixed ASCII/Unicode text, decode rejecting out-of-range and invalid-UTF-8 ids, and 200 seeded random byte strings roundtripping with every id in range; its broken variant (a decode that drops the last byte) fails on the roundtrip clause, the test suite checks 300 seeded random byte strings plus an independent single-occurrence-merge oracle, and the default tokenizer's 96 learned merges compress an out-of-corpus English sample to 122 tokens for 244 bytes (0.50). The ring buffer passes all 9 of its examples, including 2,000 seeded random operations at capacity 7 checked against a `collections.deque` oracle after every operation and push-on-full rejection leaving the contents untouched; its broken variant (an off-by-one wraparound modulus, `capacity - 1` instead of `capacity`) fails on the FIFO contents clause, and the test suite runs 10,000 seeded random operations across capacities 1, 2, 3, 7, and 16 against the deque oracle. The rate limiter passes all 9 of its examples, including refill capped at capacity with the excess provably not banked, backwards time rejected with state unchanged, and 2,000 seeded random operations checked against an independent oracle model; its broken variant (an uncapped refill banking 204 tokens in a capacity-5 bucket) fails on the refill clause, and the test suite runs 12,500 seeded random operations across five (capacity, refill_rate) pairs against the oracle, including acquire sizes above capacity. Tests: `pytest` — 82 passed.
 
 ## Quickstart
 
@@ -68,6 +72,7 @@ python -m contractkit check demos/ledger.py          # runtime-check the ledger 
 python -m contractkit check demos/scheduler.py       # runtime-check the scheduler contract
 python -m contractkit check demos/tokenizer.py       # runtime-check the tokenizer contract
 python -m contractkit check demos/ringbuf.py         # runtime-check the ring buffer contract
+python -m contractkit check demos/rate_limiter.py          # runtime-check the rate limiter contract
 ```
 
 Python 3.11+, standard library only; pytest is the sole dev dependency. The Rattle projects need the Rattle toolchain (see STUDY.md for build requirements).
@@ -77,13 +82,13 @@ Python 3.11+, standard library only; pytest is the sole dev dependency. The Ratt
 - `STUDY.md` — the working knowledge for writing these projects: how to write a contract, how a proof obligation is discharged, what is proved vs trusted, build requirements. Grounded in the Rattle repo, cited throughout.
 - `projects/` — the Rattle projects, each with its own README.
 - `contractkit/` — runtime contract checking in Rattle's style.
-- `demos/` — the ledger, kvstore, scheduler, tokenizer, and ring buffer contracts running today, each with the broken variant the checker catches.
+- `demos/` — the ledger, kvstore, scheduler, tokenizer, ring buffer, and rate limiter contracts running today, each with the broken variant the checker catches.
 
 ## Roadmap
 
-1. Build Rattle when hardware allows (32 GiB RAM); machine-check all seven projects and publish the verdicts, including the axioms each proof uses.
+1. Build Rattle when hardware allows (32 GiB RAM); machine-check all eight projects and publish the verdicts, including the axioms each proof uses.
 2. Port the ledger demo's remaining cases to real Rattle proofs; grow verified-vec with a verified binary search.
-3. Further verified projects: extend verified-scheduler with release times under a revised contract; grow verified-tokenizer with special tokens under a revised contract; add an overwrite-oldest verified-ringbuf variant under its own revised contract.
+3. Further verified projects: extend verified-scheduler with release times under a revised contract; grow verified-tokenizer with special tokens under a revised contract; add an overwrite-oldest verified-ringbuf variant under its own revised contract; extend verified-rate-limiter with a wait-time query (ticks until n tokens are available) under a revised contract.
 4. Contract generation for LLM-written code: draft `requires`/`ensures` clauses from a function's intent, check them at runtime with contractkit, and promote the survivors to Rattle proofs.
 
 Companion Rattle projects live in [rattlelab](https://github.com/usmanali-hub/rattlelab), the wider Rattle projects collection; verity is the flagship verified-code repo.

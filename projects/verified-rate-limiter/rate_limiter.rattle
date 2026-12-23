@@ -1,0 +1,274 @@
+// verified-rate-limiter: a token-bucket rate limiter whose
+// guarantees are stated as proof-carrying contracts,
+// runtime-checked today with machine proof pending hardware
+// (see Status below).
+//
+// The limiter: a bucket holding up to `capacity` tokens,
+// refilling at `refill_rate` tokens per time tick. It starts
+// full. The caller supplies monotonic integer time and calls
+// `refill(now)` before `try_acquire(n)`; the limiter reads no
+// clock itself, and `try_acquire` never refills on its own and
+// never blocks.
+//
+// Everything is integer arithmetic: capacity, tokens,
+// refill_rate, and time (a tick count in whatever unit the
+// caller chooses) are all integers. That is a deliberate
+// contract decision, not a simplification: with integers every
+// clause below is an exact equality an arithmetic tactic can
+// discharge, while a float refill (rate times elapsed seconds)
+// would make "decrease by exactly n" and the refill formula
+// approximate statements about rounding, and would add the
+// float no-NaN obligations. The cost is granularity: a rate
+// below one token per tick needs scaled units (see README.md).
+//
+// The contract, in plain English. Eight clauses state what the
+// operations guarantee:
+//
+// 1. Bounds and invariant: capacity > 0 and refill_rate >= 0
+//    are fixed at construction and never change;
+//    0 <= tokens <= capacity always (`specs.well_formed`, the
+//    type's ghost invariant). A new limiter starts full
+//    (tokens == capacity) with last_refill == now.
+// 2. Refill is exact and capped: refill(now) sets tokens to
+//    min(capacity, old tokens + refill_rate * (now - old
+//    last_refill)) and last_refill to now. Tokens never exceed
+//    capacity, and refill beyond capacity is discarded, not
+//    banked for later.
+// 3. Refill is monotonic in time: refill never decreases
+//    tokens, refilling at the same time changes no tokens, and
+//    from the same state a later time never yields fewer tokens
+//    than an earlier time (the monotonicity lemma in
+//    proofs/Lib.antt).
+// 4. Time never goes backwards: refill(now) and available(now)
+//    require now >= last_refill. That is a precondition each
+//    verified caller must prove, not a clamp: clamping would
+//    silently hide a broken clock, while the precondition makes
+//    the caller state its monotonic-time assumption where the
+//    checker can see it.
+// 5. Acquire succeeds exactly when affordable: try_acquire(n)
+//    returns true if and only if tokens >= n, and then tokens
+//    decrease by exactly n. Capacity, refill_rate, and
+//    last_refill do not change.
+// 6. A failed acquire changes nothing: if tokens < n,
+//    try_acquire returns false and the whole state is exactly
+//    as it was. In particular n > capacity can never succeed,
+//    however long the caller waits, because tokens <= capacity
+//    < n always. Explicit refill is what makes this clause
+//    exact: a failed acquire does not even move last_refill.
+// 7. Acquiring zero always succeeds: try_acquire(0) returns
+//    true (0 <= tokens always, so clause 5's success branch is
+//    the only reachable one) and changes nothing. Negative n
+//    does not exist here: n is a usize.
+// 8. available(now) observes without mutating: it returns
+//    exactly what refill(now) would set tokens to, and takes
+//    &self, so non-mutation is also the borrow checker's
+//    business. available(last_refill) == tokens.
+//
+// Preconditions (`requires`): capacity is positive (`new`), and
+// time does not go backwards (`refill`, `available`).
+// refill_rate >= 0, n >= 0, and now >= 0 come from usize.
+// Every function is #[total]: there are no loops, only a fixed
+// number of arithmetic operations, and the one division is
+// guarded by refill_rate > 0.
+//
+// Honest failure modes of the design (not of the contract):
+// integer granularity makes refill bursty at tick boundaries
+// and rates below one token per tick need scaled units; there
+// is no fairness or queueing (who gets tokens is the caller's
+// problem, try_acquire never waits); the limiter is
+// single-threaded and trusts the caller's monotonic clock.
+// See README.md.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Not yet
+// machine-checked: building Rattle from source needs 32 GiB of
+// memory (see ../../STUDY.md), beyond the machine this was
+// written on. Machine-checking is pending hardware; no proof
+// here is claimed checked. The same contracts run today as
+// runtime checks in ../../demos/rate_limiter.py under
+// contractkit. Runtime checking covers the executions tried; it
+// is not proof.
+
+// Ghost invariant (stated in specs/Lib.antt as `well_formed`):
+// capacity is positive and tokens never exceed it. refill_rate
+// and last_refill need no invariant clause: usize already gives
+// refill_rate >= 0 and last_refill >= 0. `new` establishes the
+// invariant; `refill` and `try_acquire` preserve it.
+#[derive(Drop)]
+pub struct RateLimiter {
+    capacity: usize,
+    // Tokens added per time tick. Zero means the bucket never
+    // refills: a fixed allowance, spent once.
+    refill_rate: usize,
+    tokens: usize,
+    // The time of the last refill (or of construction).
+    last_refill: usize,
+}
+
+// The refill formula, computed without overflow. The spec
+// formula is min(capacity, tokens + refill_rate * elapsed), but
+// the naive product can overflow usize for a long elapsed time,
+// which in Rattle is a proof obligation, not a wrap. The branch
+// avoids forming the product when it would exceed the room left
+// in the bucket: elapsed > room / refill_rate exactly when
+// refill_rate * elapsed > room (for refill_rate > 0), and in
+// the other branch the product is at most room, so the sum is
+// at most capacity. The division is guarded by refill_rate > 0.
+#[total]
+fn refilled(
+    tokens: usize,
+    capacity: usize,
+    refill_rate: usize,
+    elapsed: usize,
+) -> usize
+    requires { tokens ≤ capacity }
+    ensures {
+        result ≡ specs.refilled tokens capacity refill_rate elapsed
+        × tokens ≤ result
+        × result ≤ capacity
+    }
+{
+    let room = capacity - tokens;
+    if refill_rate > 0 && elapsed > room / refill_rate {
+        capacity
+    } else {
+        tokens + refill_rate * elapsed
+    }
+}
+
+impl RateLimiter {
+    #[total]
+    pub fn new(
+        capacity: usize,
+        refill_rate: usize,
+        now: usize,
+    ) -> RateLimiter
+        requires { 0 < capacity }
+        ensures {
+            specs.tokens result ≡ capacity
+            × specs.capacity result ≡ capacity
+            × specs.refill_rate result ≡ refill_rate
+            × specs.last_refill result ≡ now
+            × specs.well_formed result
+        }
+    {
+        RateLimiter {
+            capacity,
+            refill_rate,
+            // Starts full: the caller may burst up to capacity
+            // immediately. A caller who wants a cold start
+            // acquires the capacity away first (clause 5 makes
+            // that exact).
+            tokens: capacity,
+            last_refill: now,
+        }
+    }
+
+    #[total]
+    pub fn refill(&mut self, now: usize) -> usize
+        requires { self.now.last_refill ≤ now }
+        ensures {
+            specs.tokens self.new
+                ≡ specs.refilled
+                    (specs.tokens self.old)
+                    (specs.capacity self.old)
+                    (specs.refill_rate self.old)
+                    (now - specs.last_refill self.old)
+            × specs.tokens self.old ≤ specs.tokens self.new
+            × specs.tokens self.new ≤ specs.capacity self.new
+            × specs.last_refill self.new ≡ now
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.refill_rate self.new ≡ specs.refill_rate self.old
+            × result ≡ specs.tokens self.new
+            × specs.well_formed self.new
+        }
+    {
+        self.tokens = refilled(
+            self.tokens,
+            self.capacity,
+            self.refill_rate,
+            now - self.last_refill,
+        );
+        self.last_refill = now;
+        self.tokens
+    }
+
+    #[total]
+    pub fn try_acquire(&mut self, n: usize) -> bool
+        ensures {
+            (result ≡ true →
+                 n ≤ specs.tokens self.old
+                 × specs.tokens self.new ≡ specs.tokens self.old - n)
+            × (result ≡ false →
+                 specs.tokens self.old < n
+                 × self.new ≡ self.old)
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.refill_rate self.new ≡ specs.refill_rate self.old
+            × specs.last_refill self.new ≡ specs.last_refill self.old
+            × specs.well_formed self.new
+        }
+    {
+        if self.tokens < n {
+            // Not affordable: return before any mutation, so the
+            // state is unchanged, last_refill included. This
+            // branch also covers n > capacity, which the
+            // invariant (tokens <= capacity) makes permanent.
+            return false;
+        }
+        // Affordable, including n == 0, which always lands here
+        // and subtracts nothing.
+        self.tokens -= n;
+        true
+    }
+
+    #[total]
+    pub fn available(&self, now: usize) -> usize
+        requires { self.now.last_refill ≤ now }
+        ensures {
+            result ≡ specs.available_at self.now now
+            × specs.tokens self.now ≤ result
+            × result ≤ specs.capacity self.now
+        }
+    {
+        refilled(
+            self.tokens,
+            self.capacity,
+            self.refill_rate,
+            now - self.last_refill,
+        )
+    }
+
+    #[total]
+    pub fn tokens(&self) -> usize
+        ensures {
+            result ≡ specs.tokens self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        self.tokens
+    }
+
+    #[total]
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ specs.capacity self.now }
+    {
+        self.capacity
+    }
+
+    #[total]
+    pub fn refill_rate(&self) -> usize
+        ensures { result ≡ specs.refill_rate self.now }
+    {
+        self.refill_rate
+    }
+
+    #[total]
+    pub fn last_refill(&self) -> usize
+        ensures { result ≡ specs.last_refill self.now }
+    {
+        self.last_refill
+    }
+}

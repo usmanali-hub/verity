@@ -1,0 +1,137 @@
+-- Proof obligations for verified-rate-limiter, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation below is listed so the pending machine check
+-- has a checklist; none is claimed discharged until AnTT accepts
+-- it. There are no loops in this project, so no obligation needs
+-- induction; the one lemma marked "handwritten" is the division
+-- equivalence, which arithmetic tactics alone will not close.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_rate_limiter.crate.needs as needs
+
+-- Shared lemmas about the refill formula. Stated here so they
+-- are not smuggled into the per-function obligations:
+-- - refilled_bounds: for tokens <= capacity,
+--   tokens <= refilled tokens capacity rate elapsed <= capacity.
+--   The upper bound is smaller's definition; the lower bound is
+--   that tokens <= capacity and tokens <= tokens + rate*elapsed,
+--   so tokens is below both arguments of smaller. Arithmetic
+--   once smaller is unfolded. This is clauses 1-3's bound half.
+-- - refilled_at_zero: refilled tokens capacity rate 0 == tokens
+--   under tokens <= capacity (the product vanishes and smaller
+--   capacity tokens is tokens). Clause 3's same-time case and
+--   clause 8's available(last_refill) == tokens.
+-- - refilled_monotonic (clause 3): for elapsed1 <= elapsed2,
+--   refilled tokens capacity rate elapsed1
+--     <= refilled tokens capacity rate elapsed2.
+--   The product is monotone in elapsed (rate is a natural), the
+--   sum is monotone, and smaller capacity is monotone in its
+--   second argument. Arithmetic with smaller unfolded by cases.
+--   Applied through available_at, this is "a later time never
+--   yields fewer tokens from the same state".
+-- - branch_equivalence (handwritten, the division lemma): for
+--   rate > 0 and room = capacity - tokens,
+--   elapsed > room / rate  exactly when  rate * elapsed > room,
+--   where / is natural division. Forward: elapsed >= room/rate
+--   + 1, and room/rate > room/rate - 1 in the rationals, so
+--   rate * elapsed > room. Backward: elapsed <= room/rate gives
+--   rate * elapsed <= rate * (room/rate) <= room. This is the
+--   one step that relates the program's overflow-safe branch to
+--   the spec's min formula, and it needs the division facts
+--   (rate * (room / rate) <= room < rate * (room / rate + 1))
+--   stated, not just grind_qf over the goal.
+-- - acquire_zero (clause 7): try_acquire's false branch needs
+--   tokens < n; at n == 0 that is tokens < 0, impossible for a
+--   natural, so the true branch is taken and subtracts 0.
+--   Follows from clause 5's clauses; no separate code path.
+-- - over_capacity_never (clause 6): under well_formed,
+--   tokens <= capacity < n gives tokens < n, so try_acquire
+--   takes the false branch at every state reachable by refill.
+--   The refill bound (refilled_bounds) is what keeps "reachable"
+--   inside well_formed.
+
+-- `refilled`: two branch families, joined by branch_equivalence.
+-- - Fill branch (rate > 0 and elapsed > room / rate): the lemma
+--   gives rate * elapsed > room, so tokens + rate * elapsed >
+--   capacity and smaller capacity _ is capacity, which is what
+--   the branch returns. Bounds are tokens <= capacity (the
+--   precondition) and capacity <= capacity.
+-- - Add branch: either rate == 0 (product is 0, result is
+--   tokens, and smaller capacity tokens is tokens by the
+--   precondition) or elapsed <= room / rate, where the lemma's
+--   backward direction gives rate * elapsed <= room, so
+--   tokens + rate * elapsed <= capacity, smaller picks the sum,
+--   and the addition cannot overflow because its result is at
+--   most capacity. The division's nonzero obligation is the
+--   branch guard rate > 0.
+pub refilled {𝓁} : needs.refilled-needs {𝓁}
+
+refilled = record { returns = λ known. grind_qf }
+
+-- `new`: the fields are the arguments, tokens is capacity, and
+-- well_formed is the precondition 0 < capacity with
+-- capacity <= capacity. Unfolding the specs definitions closes
+-- every goal.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `refill`: the token update is `refilled` at
+-- elapsed = now - last_refill, exact under the precondition
+-- last_refill <= now (natural subtraction does not truncate).
+-- The formula clause is refilled's own ensures; monotonicity
+-- (tokens old <= tokens new) and the capacity bound are
+-- refilled_bounds; last_refill, capacity, and refill_rate
+-- clauses are the field assignments; well_formed is the bound
+-- plus capacity unchanged. Note what is not claimed: refill
+-- does not promise tokens reach capacity, only the exact
+-- formula, so a short wait honestly yields a partial bucket.
+pub refill {𝓁} : needs.refill-needs {𝓁}
+
+refill = record { returns = λ known. grind_qf }
+
+-- `try_acquire`: two branch families.
+-- - Not affordable (tokens < n): the return precedes any
+--   mutation, so self.new == self.old by construction, and the
+--   size fact is the branch fact. Failure atomicity (clause 6)
+--   is this branch and nothing else; over_capacity_never and
+--   acquire_zero read off which n can reach it.
+-- - Affordable (n <= tokens): tokens become tokens - n exactly
+--   (no truncation, since n <= tokens), capacity, refill_rate,
+--   and last_refill are untouched fields, and well_formed holds
+--   because tokens - n <= tokens <= capacity.
+pub try_acquire {𝓁} : needs.try_acquire-needs {𝓁}
+
+try_acquire = record { returns = λ known. grind_qf }
+
+-- `available`: the result is `refilled` at the same elapsed
+-- refill would use, which is specs.available_at unfolded; the
+-- bounds are refilled_bounds. &self, so nothing changes, and
+-- available(now) == the tokens refill(now) would store because
+-- both are the same function application (clause 8).
+pub available {𝓁} : needs.available-needs {𝓁}
+
+available = record { returns = λ known. grind_qf }
+
+-- `tokens`, `capacity`, `refill_rate`, `last_refill`: the
+-- results are the spec definitions unfolded; the tokens bound
+-- is the tokens clause of well_formed.
+pub tokens {𝓁} : needs.tokens-needs {𝓁}
+
+tokens = record { returns = λ known. grind_qf }
+
+pub capacity {𝓁} : needs.capacity-needs {𝓁}
+
+capacity = record { returns = λ known. grind_qf }
+
+pub refill_rate {𝓁} : needs.refill_rate-needs {𝓁}
+
+refill_rate = record { returns = λ known. grind_qf }
+
+pub last_refill {𝓁} : needs.last_refill-needs {𝓁}
+
+last_refill = record { returns = λ known. grind_qf }

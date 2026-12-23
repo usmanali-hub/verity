@@ -1,0 +1,93 @@
+-- Contract vocabulary for verified-rate-limiter, following the
+-- guide's specs/Lib.antt pattern. Contracts see mathematical
+-- values: capacity, refill rate, tokens, and time are natural
+-- numbers. Every definition here is part of the contract a
+-- reviewer must check (see ../../STUDY.md): a wrong `refilled`
+-- would make the refill clause mean something other than what
+-- the README says.
+--
+-- Clause map (rate_limiter.rattle ensures -> definitions below):
+-- 1. Bounds/invariant: `well_formed`, `tokens`, `capacity`,
+--    `refill_rate`, `last_refill`.
+-- 2. Refill exact and capped: `refilled`, the min formula.
+-- 3. Refill monotonic in time: the `tokens old <= tokens new`
+--    conjunct on refill, plus the monotonicity lemma over
+--    `refilled`/`available_at` in proofs/Lib.antt.
+-- 4. Time never goes backwards: the `requires` clauses on
+--    refill/available (last_refill <= now); there is no spec
+--    definition, the precondition is the statement.
+-- 5. Acquire succeeds exactly when affordable: the true/false
+--    transition clauses over `tokens`.
+-- 6. Failed acquire unchanged, n > capacity never succeeds:
+--    the false clause (`self.new == self.old`) with
+--    `well_formed` bounding tokens by capacity.
+-- 7. Acquire zero always succeeds: clause 5 at n == 0, since
+--    0 <= tokens for every natural tokens.
+-- 8. available observes: `available_at`, and snapshot-style
+--    equality of the result with it.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb
+from std.Bool use cond
+
+-- The smaller of two naturals, in the guide's `larger` shape.
+-- This is the cap in the refill formula, stated explicitly so
+-- the contract does not depend on a library min.
+abbrev pub smaller : ℕ → ℕ → ℕ
+
+smaller x y = cond (ltb x y) x y
+
+abbrev pub capacity : RateLimiter → ℕ
+
+capacity limiter = limiter.capacity
+
+abbrev pub refill_rate : RateLimiter → ℕ
+
+refill_rate limiter = limiter.refill_rate
+
+abbrev pub tokens : RateLimiter → ℕ
+
+tokens limiter = limiter.tokens
+
+abbrev pub last_refill : RateLimiter → ℕ
+
+last_refill limiter = limiter.last_refill
+
+-- The refill formula (clause 2): tokens after `elapsed` ticks,
+-- capped at capacity. In the spec these are natural numbers and
+-- the product cannot overflow; the program's branch form (see
+-- rate_limiter.rattle) is proved equal to this definition, and
+-- that equivalence is where the overflow obligation lives.
+-- Excess beyond capacity is discarded by the smaller: nothing
+-- in this definition banks it for later.
+abbrev pub refilled : ℕ → ℕ → ℕ → ℕ → ℕ
+
+refilled tokens capacity refill_rate elapsed =
+    smaller capacity (tokens + refill_rate * elapsed)
+
+-- What refill(now) would set tokens to, without mutating
+-- (clause 8). Natural subtraction truncates, but the contract
+-- only ever applies this under the precondition
+-- last_refill <= now, where now - last_refill is exact. At
+-- now == last_refill the elapsed time is 0 and this is the
+-- stored token count (under well_formed), which is clause 3's
+-- same-time case.
+abbrev pub available_at : RateLimiter → ℕ → ℕ
+
+available_at limiter now =
+    refilled limiter.tokens limiter.capacity limiter.refill_rate
+        (now - limiter.last_refill)
+
+-- The ghost invariant every RateLimiter carries: positive
+-- capacity, tokens within capacity. refill_rate >= 0 and
+-- last_refill >= 0 need no clause; they are natural numbers.
+-- `new` establishes it; `refill` and `try_acquire` preserve it;
+-- the accessors rely on it for their bounds. Reviewing this
+-- definition is part of reviewing the contract (see
+-- ../../STUDY.md): without the tokens bound, clause 6's
+-- "n > capacity can never succeed" would not follow.
+abbrev pub well_formed : RateLimiter → Prop
+
+well_formed limiter =
+    0 < limiter.capacity
+    × limiter.tokens ≤ limiter.capacity
