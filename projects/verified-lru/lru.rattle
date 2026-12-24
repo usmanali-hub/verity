@@ -1,0 +1,322 @@
+// verified-lru: a bounded least-recently-used cache whose
+// guarantees are stated as proof-carrying contracts,
+// runtime-checked today with machine proof pending hardware
+// (see Status below).
+//
+// The cache: at most `capacity` entries, ordered
+// least-recently-used first, most-recently-used last. That order
+// is part of the observable state, because it decides what the
+// next eviction removes. `get` and `put` promote their key to
+// most-recently-used; `put` of a new key into a full cache evicts
+// exactly the least-recently-used entry and returns its key, so
+// eviction is reported, never silent. `peek` observes without
+// promoting.
+//
+// The contract, in plain English. Eight clauses state what the
+// operations guarantee, all of them over the observable entry
+// list (`specs.entries`: (key, value) pairs, LRU first):
+//
+// 1. Bounds and invariant: capacity > 0 is fixed at construction
+//    and never changes; 0 <= size <= capacity always; keys are
+//    unique, so every key has exactly one value and one position
+//    in the order (`specs.well_formed`, the type's ghost
+//    invariant). A new cache is empty.
+// 2. A get hit promotes: get(key) on a present key returns its
+//    stored value and moves the key to most-recently-used
+//    (`specs.after_get`). Every other entry keeps its value and
+//    its relative order; size and capacity do not change. A get
+//    is a write to the order, not a pure read.
+// 3. A get miss changes nothing: get(key) on an absent key
+//    returns None and the whole state, order included, is exactly
+//    as it was. A miss creates no entry and neither protects nor
+//    endangers any resident key.
+// 4. Put on an existing key updates and promotes: the value is
+//    replaced, the key becomes most-recently-used, size is
+//    unchanged, and nothing is evicted, even when the cache is
+//    full (put returns None). Other entries keep their values
+//    and relative order.
+// 5. Put of a new key into a non-full cache inserts it as
+//    most-recently-used, size grows by one, nothing is evicted
+//    (put returns None), and resident entries keep their values
+//    and relative order.
+// 6. Put of a new key into a full cache evicts exactly the
+//    least-recently-used entry, inserts the new key as
+//    most-recently-used, and size stays at capacity. Put returns
+//    Some(evicted key). The survivors keep their values and
+//    relative order; the evicted key is gone. Capacity 1 is the
+//    sharp case: every new key evicts the sole resident.
+//    Clauses 4-6 are the three branches of `specs.after_put` and
+//    `specs.evicted_on_put`, stated once so the program and the
+//    contract cannot drift into different eviction policies.
+// 7. peek and keys observe without mutating: peek(key) returns
+//    the stored value or None and does not promote, so peeking at
+//    the least-recently-used key does not save it from eviction.
+//    keys() returns the resident keys least-recently-used first.
+//    Both take &self, so non-mutation is also the borrow
+//    checker's business.
+// 8. Delete removes only its key: delete(key) on a present key
+//    returns true, removes that entry, and the survivors keep
+//    their values and relative order; on an absent key it
+//    returns false and changes nothing.
+//
+// Preconditions (`requires`): capacity is positive (`new`).
+// Keys are u32 and values u64, so their ranges come from the
+// types. Every function is #[total]: the loops (find, without,
+// keys) are bounded by the entry count, and every `at` call is
+// discharged by find's ensures clause or by well_formed, the
+// verified-vec pattern.
+//
+// Representation: a Vec of entries searched linearly, like
+// verified-kvstore's entry list, rebuilt without the promoted or
+// evicted key on each mutation. Every operation is O(size).
+// That is a deliberate contract decision, not an oversight: the
+// interesting property is the eviction order, and a hash map
+// plus linked list would add representation invariants (bucket
+// chains, link consistency) that say nothing about LRU. The
+// price is speed, stated in README.md: this cache is for
+// capacities where a linear scan is fine, and the contract is
+// what a faster representation would have to preserve.
+//
+// Honest failure modes of the design (not of the contract): O(n)
+// operations; get mutates, so concurrent readers cannot share
+// the cache without synchronisation the contract does not
+// provide; recency is exact LRU, so a one-time scan of many keys
+// evicts genuinely hot entries (scan resistance, as in LRU-K or
+// TinyLFU admission, is a different contract); no TTL, no
+// weighting by entry size, no persistence. See README.md.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Not yet
+// machine-checked: building Rattle from source needs 32 GiB of
+// memory (see ../../STUDY.md), beyond the machine this was
+// written on. Machine-checking is pending hardware; no proof
+// here is claimed checked. The same contracts run today as
+// runtime checks in ../../demos/lru.py under contractkit.
+// Runtime checking covers the executions tried; it is not proof.
+
+#[derive(Drop)]
+pub struct Entry {
+    key: u32,
+    value: u64,
+}
+
+// Ghost invariant (stated in specs/Lib.antt as `well_formed`):
+// capacity is positive, the entry count never exceeds it, and
+// keys are unique, so lookup and position are functions of the
+// key alone. `new` establishes it; `get`, `put`, and `delete`
+// preserve it; every operation relies on it.
+#[derive(Drop)]
+pub struct LruCache {
+    // Least-recently-used first, most-recently-used last. The
+    // head is the next eviction victim; the tail is the most
+    // recent get or put.
+    entries: Vec<Entry>,
+    capacity: usize,
+}
+
+impl LruCache {
+    #[total]
+    pub fn new(capacity: usize) -> LruCache
+        requires { 0 < capacity }
+        ensures {
+            specs.entries result ≡ []
+            × specs.size result ≡ 0
+            × specs.capacity result ≡ capacity
+            × specs.well_formed result
+        }
+    {
+        LruCache {
+            entries: Vec::new(),
+            capacity,
+        }
+    }
+
+    #[total]
+    pub fn get(&mut self, key: u32) -> Option<u64>
+        ensures {
+            result ≡ specs.lookup self.old key
+            × specs.entries self.new
+                ≡ specs.after_get (specs.entries self.old) key
+            × specs.size self.new ≡ specs.size self.old
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        match self.find(key) {
+            Ok(i) => {
+                let value = self.entries.at(i).value;
+                // Promote: rebuild without the key, then append
+                // it as most-recently-used. Every other entry
+                // keeps its relative order because `without`
+                // copies in order.
+                let mut rebuilt = self.without(key);
+                rebuilt.push(Entry { key, value });
+                self.entries = rebuilt;
+                Some(value)
+            }
+            Err(()) => {
+                // Miss: return before any mutation, so the state,
+                // order included, is unchanged (clause 3).
+                None
+            }
+        }
+    }
+
+    #[total]
+    pub fn put(&mut self, key: u32, value: u64) -> Option<u32>
+        ensures {
+            result ≡ specs.evicted_on_put
+                (specs.entries self.old)
+                (specs.capacity self.old) key
+            × specs.entries self.new
+                ≡ specs.after_put
+                    (specs.entries self.old)
+                    (specs.capacity self.old) key value
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.size self.new ≤ specs.capacity self.new
+            × specs.well_formed self.new
+        }
+    {
+        match self.find(key) {
+            Ok(_) => {
+                // Existing key: update and promote, evict nothing,
+                // full or not (clause 4).
+                let mut rebuilt = self.without(key);
+                rebuilt.push(Entry { key, value });
+                self.entries = rebuilt;
+                None
+            }
+            Err(()) => {
+                if self.entries.len() < self.capacity {
+                    // New key, room available: append as
+                    // most-recently-used (clause 5).
+                    self.entries.push(Entry { key, value });
+                    None
+                } else {
+                    // New key, full: the head is the
+                    // least-recently-used entry. well_formed and
+                    // fullness give len == capacity > 0, so the
+                    // head exists. Rebuild without it, append the
+                    // new key, report the eviction (clause 6).
+                    let evicted = self.entries.at(0).key;
+                    let mut rebuilt = self.without(evicted);
+                    rebuilt.push(Entry { key, value });
+                    self.entries = rebuilt;
+                    Some(evicted)
+                }
+            }
+        }
+    }
+
+    #[total]
+    pub fn peek(&self, key: u32) -> Option<u64>
+        ensures { result ≡ specs.lookup self.now key }
+    {
+        match self.find(key) {
+            Ok(i) => Some(self.entries.at(i).value),
+            Err(()) => None,
+        }
+    }
+
+    #[total]
+    pub fn delete(&mut self, key: u32) -> bool
+        ensures {
+            (result ≡ true →
+                 specs.contains self.old key
+                 × specs.entries self.new
+                     ≡ specs.without_key
+                         (specs.entries self.old) key
+                 × specs.size self.new + 1 ≡ specs.size self.old)
+            × (result ≡ false →
+                 specs.lookup self.old key ≡ None
+                 × self.new ≡ self.old)
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        match self.find(key) {
+            Ok(_) => {
+                self.entries = self.without(key);
+                true
+            }
+            Err(()) => false,
+        }
+    }
+
+    #[total]
+    pub fn keys(&self) -> Vec<u32>
+        ensures { result ≡ specs.keys self.now }
+    {
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            out.push(self.entries.at(i).key);
+            i += 1;
+        }
+        out
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures {
+            result ≡ specs.size self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        self.entries.len()
+    }
+
+    #[total]
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ specs.capacity self.now }
+    {
+        self.capacity
+    }
+
+    // The entries with `key` removed, relative order kept. This
+    // is the one rebuilding step behind promotion, eviction, and
+    // delete, so its contract is stated once and each caller
+    // reads its clause off it.
+    #[total]
+    fn without(&self, key: u32) -> Vec<Entry>
+        ensures {
+            result ≡ specs.without_key (specs.entries self.now) key
+        }
+    {
+        let mut out: Vec<Entry> = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            let entry = self.entries.at(i);
+            if entry.key != key {
+                out.push(Entry {
+                    key: entry.key,
+                    value: entry.value,
+                });
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[total]
+    fn find(&self, key: u32) -> Result<usize, ()>
+        ensures {
+            (result ≡ Ok i → i < length self.now.entries
+                 × specs.entry_key self.now i ≡ key)
+            × (result is Err _ → ∀ i. i < length self.now.entries →
+                 specs.entry_key self.now i ≢ key)
+        }
+    {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries.at(i).key == key {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(())
+    }
+}

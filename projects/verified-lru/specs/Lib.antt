@@ -1,0 +1,151 @@
+-- Contract vocabulary for verified-lru, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values: the
+-- entry list is a list of entries (least-recently-used first),
+-- keys and values are natural numbers, and a lookup result is an
+-- Option of a natural. Every definition here is part of the
+-- contract a reviewer must check (see ../../STUDY.md): a wrong
+-- `after_put` would make the eviction clauses mean something
+-- other than what the README says.
+--
+-- Clause map (lru.rattle ensures -> definitions below):
+-- 1. Bounds/invariant: `well_formed`, `size`, `capacity`,
+--    `entry_key`.
+-- 2. Get hit promotes: `after_get` on a present key, with
+--    `lookup` for the returned value.
+-- 3. Get miss unchanged: `after_get` on an absent key is the
+--    identity, by its None branch.
+-- 4. Put existing updates/promotes, no eviction: the contains
+--    branch of `after_put`, and `evicted_on_put` is None there.
+-- 5. Put new non-full inserts at MRU: the length < capacity
+--    branch of `after_put`, `evicted_on_put` None.
+-- 6. Put new full evicts the LRU head: the remaining branch of
+--    `after_put` (tail ++ [new entry]) and `evicted_on_put`
+--    returning the head key.
+-- 7. peek/keys observe: `lookup`, and `keys` as the key list in
+--    LRU-to-MRU order.
+-- 8. Delete: `without_key`, with `contains` deciding the result.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth
+
+abbrev pub entries : LruCache → List Entry
+
+entries cache = cache.entries
+
+-- The value stored under a key, or None if the key is absent.
+-- The well_formed invariant means at most one entry matches, so
+-- "the first match" and "the match" are the same thing.
+abbrev pub lookup_in : List Entry → ℕ → Option ℕ
+
+lookup_in [] key = None
+
+lookup_in (e :: rest) key =
+    if e.key ≡ key then Some e.value else lookup_in rest key
+
+abbrev pub lookup : LruCache → ℕ → Option ℕ
+
+lookup cache key = lookup_in cache.entries key
+
+abbrev pub contains : LruCache → ℕ → Prop
+
+contains cache key = lookup cache key ≢ None
+
+abbrev pub size : LruCache → ℕ
+
+size cache = length cache.entries
+
+abbrev pub capacity : LruCache → ℕ
+
+capacity cache = cache.capacity
+
+abbrev pub entry_key : LruCache → ℕ → ℕ
+
+entry_key cache i = (nth cache.entries i).key
+
+-- The resident keys, least-recently-used first: the observable
+-- order clause 7 reports.
+abbrev pub keys_in : List Entry → List ℕ
+
+keys_in [] = []
+
+keys_in (e :: rest) = e.key :: keys_in rest
+
+abbrev pub keys : LruCache → List ℕ
+
+keys cache = keys_in cache.entries
+
+-- The entries with `key` removed, relative order of the
+-- survivors kept. The one filter behind promotion, eviction,
+-- and delete; its order preservation is what clauses 2, 4, and 8
+-- mean by "relative order unchanged".
+abbrev pub without_key : List Entry → ℕ → List Entry
+
+without_key [] key = []
+
+without_key (e :: rest) key =
+    if e.key ≡ key
+    then without_key rest key
+    else e :: without_key rest key
+
+-- The entry list after get(key) (clauses 2-3): a miss is the
+-- identity; a hit removes the key and re-appends it as
+-- most-recently-used with its stored value.
+abbrev pub after_get : List Entry → ℕ → List Entry
+
+after_get entries key =
+    match lookup_in entries key with
+    | None => entries
+    | Some value =>
+        without_key entries key
+            ++ [ Entry { key = key, value = value } ]
+
+-- The entry list after put(key, value) at the given capacity
+-- (clauses 4-6), one branch per clause: existing key updates and
+-- promotes; new key with room appends; new key when full drops
+-- the head (the least-recently-used entry) and appends. The []
+-- sub-case of the full branch is unreachable under well_formed
+-- (full means length = capacity > 0); it exists to keep the
+-- definition total, and there it inserts into an empty cache.
+abbrev pub after_put : List Entry → ℕ → ℕ → ℕ → List Entry
+
+after_put entries capacity key value =
+    if lookup_in entries key ≢ None
+    then without_key entries key
+             ++ [ Entry { key = key, value = value } ]
+    else if length entries < capacity
+    then entries ++ [ Entry { key = key, value = value } ]
+    else match entries with
+         | [] => [ Entry { key = key, value = value } ]
+         | _ :: rest =>
+             rest ++ [ Entry { key = key, value = value } ]
+
+-- The key put evicts, or None when it evicts nothing (clauses
+-- 4-6 read from the return value): only the full-and-new branch
+-- evicts, and the victim is exactly the head key.
+abbrev pub evicted_on_put : List Entry → ℕ → ℕ → Option ℕ
+
+evicted_on_put entries capacity key =
+    if lookup_in entries key ≢ None
+    then None
+    else if length entries < capacity
+    then None
+    else match entries with
+         | [] => None
+         | e :: _ => Some e.key
+
+-- The ghost invariant every LruCache carries: positive capacity,
+-- entry count within capacity, keys unique. `new` establishes
+-- it; `get`, `put`, and `delete` preserve it; `find` and the
+-- head access in put's full branch rely on it. Reviewing this
+-- definition is part of reviewing the contract (see
+-- ../../STUDY.md): without uniqueness, "the position of a key in
+-- the order" and clause 6's "exactly the least-recently-used
+-- entry" would not be well-defined.
+abbrev pub well_formed : LruCache → Prop
+
+well_formed cache =
+    0 < cache.capacity
+    × length cache.entries ≤ cache.capacity
+    × (∀ i j. i < size cache → j < size cache → i ≢ j →
+        entry_key cache i ≢ entry_key cache j)

@@ -1,0 +1,166 @@
+-- Proof obligations for verified-lru, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation below is listed so the pending machine check
+-- has a checklist; none is claimed discharged until AnTT accepts
+-- it. The lemmas marked "handwritten" are the ones arithmetic
+-- tactics alone will not close: they need induction over the
+-- entry list.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_lru.crate.needs as needs
+
+-- Shared lemmas about the entry list. Stated here so they are
+-- not smuggled into the per-function obligations:
+-- - without_key_lookup (handwritten, induction on the list):
+--   for k /= key, lookup_in (without_key entries key) k
+--   == lookup_in entries k, and lookup_in (without_key entries
+--   key) key == None. This is the frame property behind clauses
+--   2, 4, and 8: removing one key touches no other key's value.
+-- - without_key_length (induction): length (without_key entries
+--   key) is length entries - 1 when the key is present and
+--   length entries when absent. Needs "present" in the
+--   lookup_in form and the uniqueness invariant to count the
+--   removed entry once; without uniqueness the filter could
+--   remove several. Size clauses for get/put/delete read off
+--   this plus the append.
+-- - without_key_distinct (induction): filtering preserves key
+--   uniqueness, so well_formed's distinctness half survives
+--   every rebuild; appending a key absent from the filtered list
+--   (the promoted, updated, or new key, by without_key_lookup
+--   or by the find Err branch) keeps it.
+-- - after_get_length / after_put_length: get preserves length
+--   (miss: identity; hit: without_key_length then +1 for the
+--   append); put's three branches give length, length + 1
+--   (under capacity), and length (tail then append, at
+--   capacity) respectively. These are clauses 1-6's size facts,
+--   and after_put_length with well_formed is what keeps size
+--   within capacity.
+-- - evicted_is_head (clause 6): evicted_on_put returns Some k
+--   only in the full-and-new branch, where k is the head key,
+--   and after_put there is tail ++ [new entry], so the evicted
+--   key is absent afterwards (uniqueness: it occurred only at
+--   the head) and every survivor keeps its relative order
+--   because the tail is untouched. Case analysis on the branch
+--   conditions; the order half is definitional.
+-- - lookup_after_put: lookup_in (after_put entries capacity key
+--   value) key == Some value in all three branches (the append
+--   is the last entry and, by without_key_lookup / absence /
+--   head-only occurrence, no earlier entry has the key), and
+--   for k /= key the lookup is the old lookup except at the
+--   evicted head, where it becomes None. Induction via
+--   without_key_lookup; this is "get after put returns the
+--   stored value" for the cache.
+-- - find_lookup (handwritten, induction on the scan): find
+--   returns Ok i exactly when lookup_in is Some, with the entry
+--   at i carrying the key, and Err exactly when lookup_in is
+--   None. The loop invariant is "no match before the scan
+--   position", the verified-kvstore pattern; get/peek/put/
+--   delete all case-split on this to reach their spec branches.
+
+-- `new`: the entry list is empty, so size is 0, distinctness is
+-- vacuous, and well_formed is the precondition 0 < capacity.
+-- Unfolding the specs definitions closes every goal.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `get`: two branch families, joined by find_lookup.
+-- - Miss (find Err): lookup is None, after_get is the identity
+--   by its None branch, and the return precedes any mutation, so
+--   entries, size, and capacity are unchanged by construction
+--   (clause 3).
+-- - Hit (find Ok i): the value read is lookup's Some value
+--   (find_lookup plus uniqueness: the entry at i is the match).
+--   The rebuild is without's contract, and appending the key
+--   with that value is after_get's Some branch unfolded.
+--   Size is after_get_length; well_formed is
+--   without_key_distinct plus the appended key's absence from
+--   the filtered list.
+pub get {𝓁} : needs.get-needs {𝓁}
+
+get = record { returns = λ known. grind_qf }
+
+-- `put`: three branch families, matching after_put's branches.
+-- - Existing key (find Ok): after_put's contains branch; the
+--   rebuild plus append is that branch unfolded, evicted_on_put
+--   is None there, size is without_key_length + 1, well_formed
+--   as in get's hit branch (clause 4).
+-- - New key with room (find Err, len < capacity): the append is
+--   after_put's middle branch; size grows by one and stays
+--   within capacity by the branch fact; distinctness because
+--   find Err gives the key's absence (clause 5).
+-- - New key, full (find Err, len == capacity): the head exists
+--   because capacity > 0 (well_formed) and len == capacity, so
+--   at(0) is discharged. without(evicted) is the tail: the
+--   evicted key occurs only at the head (uniqueness), so
+--   filtering it removes exactly the head, which is after_put's
+--   full branch. evicted_on_put is Some(head key) by
+--   evicted_is_head. Size stays at capacity; distinctness as
+--   above (clause 6). Capacity 1 needs no separate argument:
+--   the tail is empty and the append is the sole entry.
+pub put {𝓁} : needs.put-needs {𝓁}
+
+put = record { returns = λ known. grind_qf }
+
+-- `peek`: find_lookup alone. Ok gives the entry whose value is
+-- lookup's Some; Err gives lookup None. &self, so nothing
+-- changes and, in particular, nothing is promoted (clause 7).
+pub peek {𝓁} : needs.peek-needs {𝓁}
+
+peek = record { returns = λ known. grind_qf }
+
+-- `delete`: two branch families.
+-- - Present (find Ok): the rebuild is without's contract, which
+--   is the ensures list equality; size drops by one by
+--   without_key_length under presence; contains holds by
+--   find_lookup; well_formed by without_key_distinct.
+-- - Absent (find Err): lookup is None and the return precedes
+--   any mutation, so the cache is unchanged by construction
+--   (clause 8).
+pub delete {𝓁} : needs.delete-needs {𝓁}
+
+delete = record { returns = λ known. grind_qf }
+
+-- `keys`: loop invariant — after i iterations, out holds
+-- keys_in of the first i entries, in order; measure len - i
+-- decreases. At exit i is the entry count and out is keys_in of
+-- the whole list, which is specs.keys unfolded. The induction
+-- is on the remaining suffix; &self, so nothing changes.
+pub keys {𝓁} : needs.keys-needs {𝓁}
+
+keys = record { returns = λ known. grind_qf }
+
+-- `size`, `capacity`: the results are the spec definitions
+-- unfolded; the size bound is well_formed's count clause.
+pub size {𝓁} : needs.size-needs {𝓁}
+
+size = record { returns = λ known. grind_qf }
+
+pub capacity {𝓁} : needs.capacity-needs {𝓁}
+
+capacity = record { returns = λ known. grind_qf }
+
+-- `without`: loop invariant — after i iterations, out is
+-- without_key of the first i entries; measure len - i
+-- decreases. The step case is without_key's own recursion: a
+-- matching entry is skipped, any other is appended, and
+-- appending to the filtered prefix is filtering the longer
+-- prefix because the filter preserves order. That append step
+-- is the one non-arithmetic point; it is induction on the
+-- prefix, stated here so it is not smuggled into get/put/delete.
+pub without {𝓁} : needs.without-needs {𝓁}
+
+without = record { returns = λ known. grind_qf }
+
+-- `find`: loop invariant — no entry before the scan position has
+-- the key; measure len - i decreases. Ok returns an in-range
+-- index carrying the key by the branch fact; Err at exit means
+-- the invariant covers the whole list. The verified-kvstore
+-- pattern; find_lookup above connects it to lookup_in.
+pub find {𝓁} : needs.find-needs {𝓁}
+
+find = record { returns = λ known. grind_qf }
