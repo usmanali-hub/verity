@@ -1,0 +1,123 @@
+-- Contract vocabulary for verified-set, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values: the
+-- element list is a list of naturals (insertion order), and
+-- membership is a proposition over that list. Every definition
+-- here is part of the contract a reviewer must check (see
+-- ../../STUDY.md): a wrong `after_add` would make the full-set
+-- clause mean something other than what the README says.
+--
+-- Clause map (set.rattle ensures -> definitions below):
+-- 1. Bounds/invariant: `well_formed`, `size`, `capacity`,
+--    `element_at`.
+-- 2. Add inserts absent with room: the length < capacity branch
+--    of `after_add`, `inserted_on_add` true there.
+-- 3. Duplicate add is a no-op: the contains branch of
+--    `after_add` is the identity, `inserted_on_add` false there,
+--    full or not.
+-- 4. Add absent when full rejected without eviction: the
+--    remaining branch of `after_add` is also the identity --
+--    no head is dropped, unlike verified-lru's `after_put` --
+--    and `inserted_on_add` is false there.
+-- 5. Remove: `without_element`, with `contains` deciding the
+--    result.
+-- 6. Contains exact: `contains` over the element list.
+-- 7. Snapshot/size: `elements` itself, with `size` its length;
+--    distinctness in `well_formed` is what makes the snapshot
+--    duplicate-free and the size the distinct count.
+-- 8. Clear: the empty list, capacity untouched.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth
+
+abbrev pub elements : BoundedSet → List ℕ
+
+elements set = set.elements
+
+-- Whether an element occurs in the list. The well_formed
+-- invariant means it occurs at most once, so "occurs" and
+-- "occurs exactly once" are the same thing for a present
+-- element, and size counts distinct present elements.
+abbrev pub contains_in : List ℕ → ℕ → Bool
+
+contains_in [] element = false
+
+contains_in (e :: rest) element =
+    if e ≡ element then true else contains_in rest element
+
+abbrev pub contains : BoundedSet → ℕ → Bool
+
+contains set element = contains_in set.elements element
+
+abbrev pub size : BoundedSet → ℕ
+
+size set = length set.elements
+
+abbrev pub capacity : BoundedSet → ℕ
+
+capacity set = set.capacity
+
+abbrev pub element_at : BoundedSet → ℕ → ℕ
+
+element_at set i = nth set.elements i
+
+-- The elements with `element` removed, relative order of the
+-- survivors kept. The one filter behind remove; its order
+-- preservation is what clause 5 means by "relative order
+-- unchanged".
+abbrev pub without_element : List ℕ → ℕ → List ℕ
+
+without_element [] element = []
+
+without_element (e :: rest) element =
+    if e ≡ element
+    then without_element rest element
+    else e :: without_element rest element
+
+-- The element list after add(element) at the given capacity
+-- (clauses 2-4), one branch per clause: present is the identity
+-- (clause 3); absent with room appends (clause 2); absent and
+-- full is also the identity, because a bounded set rejects the
+-- add rather than evicting a resident (clause 4). The two
+-- identity branches are kept separate, in the same order the
+-- program tests them, so the duplicate case is decided before
+-- fullness is ever consulted.
+abbrev pub after_add : List ℕ → ℕ → ℕ → List ℕ
+
+after_add elements capacity element =
+    if contains_in elements element ≡ true
+    then elements
+    else if length elements < capacity
+    then elements ++ [ element ]
+    else elements
+
+-- Whether add(element) inserts (clauses 2-4 read from the
+-- return value): true in exactly the absent-with-room branch.
+-- A false return therefore means one of two different things --
+-- already present, or full -- and clauses 3 and 4 state that
+-- the state is unchanged in both, which is what lets a caller
+-- tell them apart afterwards with contains.
+abbrev pub inserted_on_add : List ℕ → ℕ → ℕ → Bool
+
+inserted_on_add elements capacity element =
+    if contains_in elements element ≡ true
+    then false
+    else if length elements < capacity
+    then true
+    else false
+
+-- The ghost invariant every BoundedSet carries: positive
+-- capacity, element count within capacity, elements distinct.
+-- `new` establishes it; `add`, `remove`, and `clear` preserve
+-- it; `find` relies on it. Reviewing this definition is part of
+-- reviewing the contract (see ../../STUDY.md): without
+-- distinctness, "size is the number of distinct present
+-- elements" and clause 7's duplicate-free snapshot would not
+-- hold, and a duplicate add could inflate the size.
+abbrev pub well_formed : BoundedSet → Prop
+
+well_formed set =
+    0 < set.capacity
+    × length set.elements ≤ set.capacity
+    × (∀ i j. i < size set → j < size set → i ≢ j →
+        element_at set i ≢ element_at set j)

@@ -1,0 +1,286 @@
+// verified-set: a bounded set whose guarantees are stated as
+// proof-carrying contracts, runtime-checked today with machine
+// proof pending hardware (see Status below).
+//
+// The set: at most `capacity` distinct elements. Snapshot order
+// is insertion order -- the order of first successful add since
+// the element was last removed or the set was cleared -- and
+// that order is part of the observable state, so a duplicate add
+// moving an element would be an observable change, not a detail.
+// `add` reports whether it inserted; adding an absent element to
+// a full set is rejected and changes nothing. Nothing is ever
+// evicted to make room: that is cache behaviour, and this is a
+// set.
+//
+// The contract, in plain English. Eight clauses state what the
+// operations guarantee, all of them over the observable element
+// list (`specs.elements`, insertion order):
+//
+// 1. Bounds and invariant: capacity > 0 is fixed at construction
+//    and never changes; 0 <= size <= capacity always; elements
+//    are distinct, so size is exactly the number of distinct
+//    present elements (`specs.well_formed`, the type's ghost
+//    invariant). A new set is empty.
+// 2. Add inserts an absent element when there is room:
+//    add(element) returns true, size grows by one, the element
+//    becomes present (appended at the end of the snapshot
+//    order), and every other element stays present in its
+//    previous relative order.
+// 3. Add of an existing element is a no-op: add(element) returns
+//    false and the whole state, snapshot order included, is
+//    exactly as it was. Size does not grow, the element does not
+//    move, and this holds even when the set is full.
+// 4. Add of an absent element to a full set is rejected without
+//    eviction: add(element) returns false and the whole state is
+//    exactly as it was. No resident element is evicted,
+//    overwritten, or moved to make room, and the new element
+//    stays absent. Clauses 2-4 are the three branches of
+//    `specs.after_add` and `specs.inserted_on_add`, stated once
+//    so the program and the contract cannot drift into different
+//    full-set policies.
+// 5. Remove returns whether the element was present: remove on a
+//    present element returns true, removes only that element,
+//    size drops by one, and the survivors keep their relative
+//    order; remove on an absent element returns false and
+//    changes nothing.
+// 6. Contains is exact and observes without mutating:
+//    contains(element) is true if and only if the element is
+//    present -- added and not since removed or cleared. It takes
+//    &self, so non-mutation is also the borrow checker's
+//    business.
+// 7. Snapshot and size report exactly the present elements:
+//    snapshot() returns the present elements in insertion order,
+//    with no duplicates and none missing, its length is size,
+//    and neither snapshot() nor size() mutates anything.
+// 8. Clear empties: clear() leaves size 0 and an empty snapshot,
+//    every element absent, capacity unchanged, and the freed
+//    room is usable by later adds.
+//
+// Preconditions (`requires`): capacity is positive (`new`).
+// Elements are u32, so their range comes from the type. Every
+// function is #[total]: the loops (find, without, snapshot) are
+// bounded by the element count, and every `at` call is
+// discharged by find's ensures clause or by the loop bound, the
+// verified-vec pattern.
+//
+// Representation: a Vec of elements searched linearly, like
+// verified-kvstore's entry list, rebuilt without the removed
+// element on remove. Every operation is O(size). That is a
+// deliberate contract decision, not an oversight: the
+// interesting properties are distinctness and the full-set
+// policy, and a hash table would add representation invariants
+// (bucket chains, hash quality) that say nothing about either.
+// The price is speed, stated in README.md: this set is for
+// capacities where a linear scan is fine, and the contract is
+// what a faster representation would have to preserve.
+//
+// Honest failure modes of the design (not of the contract): O(n)
+// operations; capacity is fixed, so a caller that outgrows it
+// must build a bigger set and drain into it; reject-on-full
+// pushes backpressure onto the caller, who must handle the false
+// return or lose the element by its own choice, in the open;
+// insertion order is observable, so callers can come to depend
+// on it even where membership was all they needed; no set
+// algebra (union, intersection), no persistence. See README.md.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Not yet
+// machine-checked: building Rattle from source needs 32 GiB of
+// memory (see ../../STUDY.md), beyond the machine this was
+// written on. Machine-checking is pending hardware; no proof
+// here is claimed checked. The same contracts run today as
+// runtime checks in ../../demos/bounded_set.py under
+// contractkit. Runtime checking covers the executions tried; it
+// is not proof.
+
+// Ghost invariant (stated in specs/Lib.antt as `well_formed`):
+// capacity is positive, the element count never exceeds it, and
+// elements are distinct, so membership, size, and snapshot
+// position are functions of the element alone. `new` establishes
+// it; `add`, `remove`, and `clear` preserve it; every operation
+// relies on it.
+#[derive(Drop)]
+pub struct BoundedSet {
+    // Present elements in insertion order, each at most once.
+    // The head is the longest-present element; the tail is the
+    // most recent successful add.
+    elements: Vec<u32>,
+    capacity: usize,
+}
+
+impl BoundedSet {
+    #[total]
+    pub fn new(capacity: usize) -> BoundedSet
+        requires { 0 < capacity }
+        ensures {
+            specs.elements result ≡ []
+            × specs.size result ≡ 0
+            × specs.capacity result ≡ capacity
+            × specs.well_formed result
+        }
+    {
+        BoundedSet {
+            elements: Vec::new(),
+            capacity,
+        }
+    }
+
+    #[total]
+    pub fn add(&mut self, element: u32) -> bool
+        ensures {
+            result ≡ specs.inserted_on_add
+                (specs.elements self.old)
+                (specs.capacity self.old) element
+            × specs.elements self.new
+                ≡ specs.after_add
+                    (specs.elements self.old)
+                    (specs.capacity self.old) element
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.size self.new ≤ specs.capacity self.new
+            × specs.well_formed self.new
+        }
+    {
+        match self.find(element) {
+            Ok(_) => {
+                // Already present: no-op, full or not. The return
+                // precedes any mutation, so size and snapshot
+                // order are unchanged (clause 3).
+                false
+            }
+            Err(()) => {
+                if self.elements.len() < self.capacity {
+                    // Absent with room: append as the most recent
+                    // insertion (clause 2).
+                    self.elements.push(element);
+                    true
+                } else {
+                    // Absent and full: reject before any mutation.
+                    // No resident is evicted or overwritten to
+                    // make room (clause 4).
+                    false
+                }
+            }
+        }
+    }
+
+    #[total]
+    pub fn remove(&mut self, element: u32) -> bool
+        ensures {
+            (result ≡ true →
+                 specs.contains self.old element
+                 × specs.elements self.new
+                     ≡ specs.without_element
+                         (specs.elements self.old) element
+                 × specs.size self.new + 1 ≡ specs.size self.old)
+            × (result ≡ false →
+                 specs.contains self.old element ≡ false
+                 × self.new ≡ self.old)
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        match self.find(element) {
+            Ok(_) => {
+                self.elements = self.without(element);
+                true
+            }
+            Err(()) => false,
+        }
+    }
+
+    #[total]
+    pub fn contains(&self, element: u32) -> bool
+        ensures { result ≡ specs.contains self.now element }
+    {
+        match self.find(element) {
+            Ok(_) => true,
+            Err(()) => false,
+        }
+    }
+
+    #[total]
+    pub fn snapshot(&self) -> Vec<u32>
+        ensures { result ≡ specs.elements self.now }
+    {
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < self.elements.len() {
+            out.push(self.elements.at(i));
+            i += 1;
+        }
+        out
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures {
+            result ≡ specs.size self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        self.elements.len()
+    }
+
+    #[total]
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ specs.capacity self.now }
+    {
+        self.capacity
+    }
+
+    #[total]
+    pub fn clear(&mut self)
+        ensures {
+            specs.elements self.new ≡ []
+            × specs.size self.new ≡ 0
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.elements = Vec::new();
+    }
+
+    // The elements with `element` removed, relative order kept.
+    // This is the one rebuilding step behind remove, so its
+    // contract is stated once and clause 5 reads off it.
+    #[total]
+    fn without(&self, element: u32) -> Vec<u32>
+        ensures {
+            result ≡ specs.without_element
+                (specs.elements self.now) element
+        }
+    {
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < self.elements.len() {
+            let resident = self.elements.at(i);
+            if resident != element {
+                out.push(resident);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[total]
+    fn find(&self, element: u32) -> Result<usize, ()>
+        ensures {
+            (result ≡ Ok i → i < length self.now.elements
+                 × specs.element_at self.now i ≡ element)
+            × (result is Err _ →
+                 specs.contains self.now element ≡ false)
+        }
+    {
+        let mut i = 0;
+        while i < self.elements.len() {
+            if self.elements.at(i) == element {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(())
+    }
+}

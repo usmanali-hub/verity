@@ -1,0 +1,158 @@
+-- Proof obligations for verified-set, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation below is listed so the pending machine check
+-- has a checklist; none is claimed discharged until AnTT accepts
+-- it. The lemmas marked "handwritten" are the ones arithmetic
+-- tactics alone will not close: they need induction over the
+-- element list.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_set.crate.needs as needs
+
+-- Shared lemmas about the element list. Stated here so they are
+-- not smuggled into the per-function obligations:
+-- - without_element_contains (handwritten, induction on the
+--   list): for e /= element, contains_in (without_element
+--   elements element) e == contains_in elements e, and
+--   contains_in (without_element elements element) element ==
+--   false. This is the frame property behind clause 5: removing
+--   one element touches no other element's membership.
+-- - without_element_length (induction): length
+--   (without_element elements element) is length elements - 1
+--   when the element is present and length elements when absent.
+--   Needs "present" in the contains_in form and the distinctness
+--   invariant to count the removed element once; without
+--   distinctness the filter could remove several copies. Size
+--   clauses for remove read off this.
+-- - without_element_distinct (induction): filtering preserves
+--   distinctness, so well_formed's distinctness half survives
+--   remove; appending an element absent from the list (the
+--   inserted element, by find's Err branch) keeps it, which is
+--   clause 1 surviving add's clause-2 branch and clause 7's
+--   duplicate-free snapshot.
+-- - after_add_length / inserted_on_add_cases: add's three
+--   branches give length (duplicate), length + 1 under capacity
+--   (insert), and length (full rejection) respectively, with
+--   inserted_on_add true in exactly the middle branch. These are
+--   clauses 2-4's size and return facts, and after_add_length
+--   with well_formed is what keeps size within capacity.
+-- - contains_after_add: contains_in (after_add elements
+--   capacity element) element is true when the element was
+--   present or was inserted, and stays false in the
+--   full-rejection branch; for e /= element, membership is the
+--   old membership in all three branches (the append is at the
+--   end and e is not the appended element; the identity branches
+--   are definitional). Induction via contains_in's recursion.
+--   This is "contains iff added and not since removed" for add,
+--   and its full-rejection half is clause 4's "the new element
+--   stays absent, every resident stays present".
+-- - find_contains (handwritten, induction on the scan): find
+--   returns Ok i exactly when contains_in is true, with the
+--   element at i equal to the searched element, and Err exactly
+--   when contains_in is false. The loop invariant is "no match
+--   before the scan position", the verified-kvstore pattern;
+--   add, remove, and contains all case-split on this to reach
+--   their spec branches.
+
+-- `new`: the element list is empty, so size is 0, distinctness
+-- is vacuous, and well_formed is the precondition 0 < capacity.
+-- Unfolding the specs definitions closes every goal.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `add`: three branch families, matching after_add's branches,
+-- joined by find_contains.
+-- - Present (find Ok): after_add's contains branch and
+--   inserted_on_add false there; the return precedes any
+--   mutation, so elements, size, capacity, and snapshot order
+--   are unchanged by construction (clause 3). Fullness is never
+--   consulted, so the full-duplicate case needs no argument.
+-- - Absent with room (find Err, len < capacity): the append is
+--   after_add's middle branch; size grows by one and stays
+--   within capacity by the branch fact; distinctness because
+--   find Err gives the element's absence (clause 2).
+-- - Absent and full (find Err, len == capacity): after_add's
+--   remaining branch is the identity and inserted_on_add is
+--   false; the return precedes any mutation, so no resident is
+--   evicted, overwritten, or moved, and contains_after_add gives
+--   the new element still absent (clause 4). Capacity 1 needs no
+--   separate argument: the sole resident simply stays.
+pub add {𝓁} : needs.add-needs {𝓁}
+
+add = record { returns = λ known. grind_qf }
+
+-- `remove`: two branch families.
+-- - Present (find Ok): the rebuild is without's contract, which
+--   is the ensures list equality; size drops by one by
+--   without_element_length under presence; contains holds by
+--   find_contains; well_formed by without_element_distinct.
+-- - Absent (find Err): contains is false and the return precedes
+--   any mutation, so the set is unchanged by construction
+--   (clause 5).
+pub remove {𝓁} : needs.remove-needs {𝓁}
+
+remove = record { returns = λ known. grind_qf }
+
+-- `contains`: find_contains alone. Ok gives membership true;
+-- Err gives membership false. &self, so nothing changes
+-- (clause 6).
+pub contains {𝓁} : needs.contains-needs {𝓁}
+
+contains = record { returns = λ known. grind_qf }
+
+-- `snapshot`: loop invariant — after i iterations, out holds
+-- the first i elements, in order; measure len - i decreases. At
+-- exit i is the element count and out is the whole element
+-- list, which is specs.elements unfolded. The induction is on
+-- the remaining suffix; &self, so nothing changes, and
+-- well_formed's distinctness is clause 7's duplicate-free half.
+pub snapshot {𝓁} : needs.snapshot-needs {𝓁}
+
+snapshot = record { returns = λ known. grind_qf }
+
+-- `size`, `capacity`: the results are the spec definitions
+-- unfolded; the size bound is well_formed's count clause, and
+-- distinctness is what makes the count the number of distinct
+-- present elements (clauses 1 and 7).
+pub size {𝓁} : needs.size-needs {𝓁}
+
+size = record { returns = λ known. grind_qf }
+
+pub capacity {𝓁} : needs.capacity-needs {𝓁}
+
+capacity = record { returns = λ known. grind_qf }
+
+-- `clear`: the element list becomes empty, so size is 0 and
+-- distinctness is vacuous; capacity is untouched, so well_formed
+-- is the old capacity fact (clause 8). Unfolding the specs
+-- definitions closes every goal.
+pub clear {𝓁} : needs.clear-needs {𝓁}
+
+clear = record { returns = λ known. grind_qf }
+
+-- `without`: loop invariant — after i iterations, out is
+-- without_element of the first i elements; measure len - i
+-- decreases. The step case is without_element's own recursion: a
+-- matching element is skipped, any other is appended, and
+-- appending to the filtered prefix is filtering the longer
+-- prefix because the filter preserves order. That append step
+-- is the one non-arithmetic point; it is induction on the
+-- prefix, stated here so it is not smuggled into remove.
+pub without {𝓁} : needs.without-needs {𝓁}
+
+without = record { returns = λ known. grind_qf }
+
+-- `find`: loop invariant — no element before the scan position
+-- equals the searched element; measure len - i decreases. Ok
+-- returns an in-range index carrying the element by the branch
+-- fact; Err at exit means the invariant covers the whole list,
+-- which is contains_in false. The verified-kvstore pattern;
+-- find_contains above connects it to contains.
+pub find {𝓁} : needs.find-needs {𝓁}
+
+find = record { returns = λ known. grind_qf }
