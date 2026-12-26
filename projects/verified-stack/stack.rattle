@@ -1,0 +1,258 @@
+// verified-stack: a bounded stack whose guarantees are stated
+// as proof-carrying contracts, runtime-checked today with
+// machine proof pending hardware (see Status below).
+//
+// The stack: at most `capacity` values, bottom to top.
+// Duplicates are separate frames, so size counts frames, not
+// distinct values. `push` reports whether the value landed;
+// pushing onto a full stack is rejected and changes nothing --
+// no frame is overwritten, evicted from the bottom, or dropped
+// to make room. `pop` and `peek` return `None` on an empty
+// stack instead of inventing a value.
+//
+// The contract, in plain English. Eight clauses state what the
+// operations guarantee, all of them over the observable frame
+// list (`specs.items`, bottom to top):
+//
+// 1. Bounds and invariant: capacity > 0 is fixed at
+//    construction and never changes; 0 <= size <= capacity
+//    always (`specs.well_formed`, the type's ghost invariant).
+//    A new stack is empty.
+// 2. Push succeeds exactly when there is room: push(value) on a
+//    non-full stack returns true, size grows by one, value
+//    becomes the new top, and every frame below keeps its
+//    place.
+// 3. Overflow is rejected: push(value) on a full stack returns
+//    false and the whole state is exactly as it was. No frame
+//    is overwritten or evicted and the rejected value is not
+//    on the stack. Clauses 2-3 are the two branches of
+//    `specs.after_push` and `specs.pushed_on_push`, stated once
+//    so the program and the contract cannot drift into
+//    different overflow policies.
+// 4. Pop is LIFO: pop() on a non-empty stack returns the top --
+//    the most recent successful push not yet popped -- size
+//    drops by one, and the frames below keep their order.
+//    Clauses 4-5 are the two branches of `specs.after_pop` and
+//    `specs.popped_on_pop`.
+// 5. Underflow is reported, not invented: pop() on an empty
+//    stack returns None and changes nothing. Repeated
+//    underflow never drives size below zero.
+// 6. Peek observes the top: peek() returns the top value, or
+//    None when empty, and asking changes nothing -- the value
+//    peek returns is the value the next pop would return. It
+//    takes &self, so non-mutation is also the borrow checker's
+//    business.
+// 7. Snapshot, size, and flags report exactly: snapshot() is
+//    the frames bottom to top, its length is size, is_empty is
+//    true exactly when size is 0, is_full exactly when size is
+//    capacity, and none of them mutates anything.
+// 8. Clear empties: clear() leaves size 0 and an empty
+//    snapshot, capacity unchanged, and the freed room is
+//    usable by later pushes.
+//
+// Preconditions (`requires`): capacity is positive (`new`).
+// Values are u32, so their range comes from the type. Every
+// function is #[total]: the loops (snapshot, without_top) are
+// bounded by the frame count, and every `at` call is discharged
+// by the branch fact that the stack is non-empty, the
+// verified-vec pattern.
+//
+// Representation: a Vec of frames, bottom first, appended at
+// the end on push and rebuilt without the last frame on pop,
+// like verified-set's element list. Push, peek, and the flags
+// are O(1); pop's rebuild, snapshot, and clear are O(size).
+// That is a deliberate contract decision, not an oversight: the
+// interesting properties are LIFO order and the overflow
+// policy, and a Vec::pop whose contract is not yet stated here
+// would add a trusted primitive the clauses would rest on. The
+// price is pop speed, stated in README.md; the contract is what
+// a faster representation would have to preserve.
+//
+// Honest failure modes of the design (not of the contract):
+// reject-on-overflow pushes backpressure onto the caller, who
+// must handle the false return or lose the value by its own
+// choice, in the open; capacity is fixed, so a caller that
+// outgrows it must build a bigger stack and drain into it;
+// bottom-to-top snapshot order is observable, so callers can
+// come to depend on it; no random access below the top, no
+// persistence. See README.md.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Not yet
+// machine-checked: building Rattle from source needs 32 GiB of
+// memory (see ../../STUDY.md), beyond the machine this was
+// written on. Machine-checking is pending hardware; no proof
+// here is claimed checked. The same contracts run today as
+// runtime checks in ../../demos/bounded_stack.py under
+// contractkit. Runtime checking covers the executions tried; it
+// is not proof.
+
+// Ghost invariant (stated in specs/Lib.antt as `well_formed`):
+// capacity is positive and the frame count never exceeds it.
+// There is deliberately no distinctness clause: duplicates are
+// separate frames, unlike verified-set. `new` establishes the
+// invariant; `push`, `pop`, and `clear` preserve it; every
+// operation relies on it.
+#[derive(Drop)]
+pub struct BoundedStack {
+    // Frames, bottom first; the top is the last element.
+    items: Vec<u32>,
+    capacity: usize,
+}
+
+impl BoundedStack {
+    #[total]
+    pub fn new(capacity: usize) -> BoundedStack
+        requires { 0 < capacity }
+        ensures {
+            specs.items result ≡ []
+            × specs.size result ≡ 0
+            × specs.capacity result ≡ capacity
+            × specs.well_formed result
+        }
+    {
+        BoundedStack {
+            items: Vec::new(),
+            capacity,
+        }
+    }
+
+    #[total]
+    pub fn push(&mut self, value: u32) -> bool
+        ensures {
+            result ≡ specs.pushed_on_push
+                (specs.items self.old)
+                (specs.capacity self.old)
+            × specs.items self.new
+                ≡ specs.after_push
+                    (specs.items self.old)
+                    (specs.capacity self.old) value
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.size self.new ≤ specs.capacity self.new
+            × specs.well_formed self.new
+        }
+    {
+        if self.items.len() < self.capacity {
+            // Room: append as the new top (clause 2).
+            self.items.push(value);
+            true
+        } else {
+            // Full: reject before any mutation. No frame is
+            // overwritten or evicted to make room (clause 3).
+            false
+        }
+    }
+
+    #[total]
+    pub fn pop(&mut self) -> Option<u32>
+        ensures {
+            result ≡ specs.popped_on_pop (specs.items self.old)
+            × specs.items self.new
+                ≡ specs.after_pop (specs.items self.old)
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.size self.new ≤ specs.capacity self.new
+            × specs.well_formed self.new
+        }
+    {
+        if self.items.len() == 0 {
+            // Underflow: report None, change nothing (clause 5).
+            None
+        } else {
+            let top = self.items.at(self.items.len() - 1);
+            self.items = self.without_top();
+            Some(top)
+        }
+    }
+
+    #[total]
+    pub fn peek(&self) -> Option<u32>
+        ensures { result ≡ specs.top self.now }
+    {
+        if self.items.len() == 0 {
+            None
+        } else {
+            Some(self.items.at(self.items.len() - 1))
+        }
+    }
+
+    #[total]
+    pub fn snapshot(&self) -> Vec<u32>
+        ensures { result ≡ specs.items self.now }
+    {
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            out.push(self.items.at(i));
+            i += 1;
+        }
+        out
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures {
+            result ≡ specs.size self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        self.items.len()
+    }
+
+    #[total]
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ specs.capacity self.now }
+    {
+        self.capacity
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ (specs.size self.now ≡ 0) }
+    {
+        self.items.len() == 0
+    }
+
+    #[total]
+    pub fn is_full(&self) -> bool
+        ensures {
+            result ≡ (specs.size self.now ≡ specs.capacity self.now)
+        }
+    {
+        self.items.len() == self.capacity
+    }
+
+    #[total]
+    pub fn clear(&mut self)
+        ensures {
+            specs.items self.new ≡ []
+            × specs.size self.new ≡ 0
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.items = Vec::new();
+    }
+
+    // The frames with the top removed, bottom-to-top order kept.
+    // This is the one rebuilding step behind pop, so its
+    // contract is stated once and clause 4 reads off it. On an
+    // empty stack it is the empty list; pop never calls it
+    // there, but the contract stays total.
+    #[total]
+    fn without_top(&self) -> Vec<u32>
+        ensures {
+            result ≡ specs.after_pop (specs.items self.now)
+        }
+    {
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i + 1 < self.items.len() {
+            out.push(self.items.at(i));
+            i += 1;
+        }
+        out
+    }
+}

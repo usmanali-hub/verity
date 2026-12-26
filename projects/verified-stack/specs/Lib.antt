@@ -1,0 +1,134 @@
+-- Contract vocabulary for verified-stack, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values: the
+-- frame list is a list of naturals (bottom to top), and the top
+-- is an option of a natural. Every definition here is part of
+-- the contract a reviewer must check (see ../../STUDY.md): a
+-- wrong `after_push` would make the overflow clause mean
+-- something other than what the README says.
+--
+-- Clause map (stack.rattle ensures -> definitions below):
+-- 1. Bounds/invariant: `well_formed`, `size`, `capacity`,
+--    `item_at`.
+-- 2. Push with room appends on top: the length < capacity
+--    branch of `after_push`, `pushed_on_push` true there.
+-- 3. Overflow rejected without overwrite or eviction: the
+--    remaining branch of `after_push` is the identity -- no
+--    head is dropped and no top is replaced, unlike a ring
+--    buffer's overwrite -- and `pushed_on_push` is false there.
+-- 4. Pop is LIFO: `after_pop` drops exactly the last frame and
+--    `popped_on_pop` is `top` of the old list, so the value
+--    returned is the most recent push not yet popped.
+-- 5. Underflow: `after_pop` of the empty list is the empty list
+--    and `popped_on_pop` there is None.
+-- 6. Peek observes the top: `top` over the frame list.
+-- 7. Snapshot/size/flags: `items` itself, with `size` its
+--    length; emptiness and fullness are size against 0 and
+--    capacity.
+-- 8. Clear: the empty list, capacity untouched.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth
+
+abbrev pub items : BoundedStack → List ℕ
+
+items stack = stack.items
+
+abbrev pub size : BoundedStack → ℕ
+
+size stack = length stack.items
+
+abbrev pub capacity : BoundedStack → ℕ
+
+capacity stack = stack.capacity
+
+abbrev pub item_at : BoundedStack → ℕ → ℕ
+
+item_at stack i = nth stack.items i
+
+-- The first `count` frames, bottom first. Structural recursion
+-- on count, which is the shape the prefix lemmas induct on
+-- (proofs/Lib.antt). Asking for more frames than the list holds
+-- returns the whole list, keeping the definition total.
+abbrev pub prefix : ℕ → List ℕ → List ℕ
+
+prefix 0 frames = []
+
+prefix (count + 1) [] = []
+
+prefix (count + 1) (frame :: rest) =
+    frame :: prefix count rest
+
+-- The top of a frame list: the last frame, or None when empty.
+-- Written as a scan carrying the last frame seen, because the
+-- list is bottom-first and the top is its end. `top_go last
+-- rest` is the top of `last :: rest` unfolded one step.
+abbrev pub top_go : ℕ → List ℕ → Option ℕ
+
+top_go last [] = Some last
+
+top_go _ (frame :: rest) = top_go frame rest
+
+abbrev pub top_of : List ℕ → Option ℕ
+
+top_of [] = None
+
+top_of (frame :: rest) = top_go frame rest
+
+abbrev pub top : BoundedStack → Option ℕ
+
+top stack = top_of stack.items
+
+-- The frame list after push(value) at the given capacity
+-- (clauses 2-3), one branch per clause: with room the value is
+-- appended as the new top (clause 2); full is the identity,
+-- because a bounded stack rejects the push rather than
+-- overwriting the top or evicting the bottom frame (clause 3).
+abbrev pub after_push : List ℕ → ℕ → ℕ → List ℕ
+
+after_push frames capacity value =
+    if length frames < capacity
+    then frames ++ [ value ]
+    else frames
+
+-- Whether push(value) lands (clauses 2-3 read from the return
+-- value): true in exactly the with-room branch. A false return
+-- therefore means one thing only -- the stack was full -- and
+-- clause 3 states the state is unchanged, which is what lets a
+-- caller pop one frame and retry safely.
+abbrev pub pushed_on_push : List ℕ → ℕ → Bool
+
+pushed_on_push frames capacity =
+    if length frames < capacity then true else false
+
+-- The frame list after pop (clauses 4-5): every frame except
+-- the top, order kept; the empty list stays empty. This is the
+-- prefix of length one less, stated through `prefix` so the
+-- frame property -- frames below the top are untouched -- is a
+-- prefix lemma, not a hope.
+abbrev pub after_pop : List ℕ → List ℕ
+
+after_pop frames = prefix (length frames - 1) frames
+
+-- What pop returns (clauses 4-5 read from the return value):
+-- the top of the old list, which is None exactly when the list
+-- is empty. Defining it as `top_of` is what makes peek and pop
+-- agree by construction (clause 6).
+abbrev pub popped_on_pop : List ℕ → Option ℕ
+
+popped_on_pop frames = top_of frames
+
+-- The ghost invariant every BoundedStack carries: positive
+-- capacity and frame count within capacity. There is
+-- deliberately no distinctness clause, unlike verified-set:
+-- duplicates are separate frames and size counts them. `new`
+-- establishes it; `push`, `pop`, and `clear` preserve it.
+-- Reviewing this definition is part of reviewing the contract
+-- (see ../../STUDY.md): without the count clause, clause 3's
+-- "full" would have no fixed meaning and push could grow the
+-- stack past its capacity.
+abbrev pub well_formed : BoundedStack → Prop
+
+well_formed stack =
+    0 < stack.capacity
+    × length stack.items ≤ stack.capacity

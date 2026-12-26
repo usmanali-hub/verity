@@ -1,0 +1,146 @@
+-- Proof obligations for verified-stack, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation below is listed so the pending machine check
+-- has a checklist; none is claimed discharged until AnTT accepts
+-- it. The lemmas marked "handwritten" are the ones arithmetic
+-- tactics alone will not close: they need induction over the
+-- frame list.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_stack.crate.needs as needs
+
+-- Shared lemmas about the frame list. Stated here so they are
+-- not smuggled into the per-function obligations:
+-- - prefix_length (handwritten, induction on count): length
+--   (prefix count frames) is count when count <= length frames
+--   and length frames otherwise. Size clauses for pop read off
+--   this: after_pop drops the length by one exactly when the
+--   stack is non-empty, and clause 1's bound survives pop
+--   because a prefix is never longer than its list.
+-- - prefix_item_at (induction on count): for i < count, the
+--   i-th frame of prefix count frames is the i-th frame of
+--   frames. This is the frame property behind clause 4:
+--   popping touches no frame below the top, in place or order.
+-- - top_of_append (handwritten, induction on the list):
+--   top_of (frames ++ [ value ]) is Some value, and after_pop
+--   (frames ++ [ value ]) is frames. Together these are the
+--   push-then-pop round trip: what push puts on top is what
+--   the next pop returns, with the stack restored exactly.
+--   The append is at the end of a bottom-first list, so both
+--   halves need the scan in top_go and the count in prefix to
+--   walk the whole list; neither is definitional.
+-- - top_of_none_iff_empty: top_of frames is None exactly when
+--   frames is the empty list, and Some v exactly when the last
+--   frame is v. Clauses 5 and 6 read off this, and it is what
+--   makes peek and pop agree: popped_on_pop is top_of by
+--   definition, peek's ensures is top, so the agreement is
+--   definitional once this lemma pins None to emptiness.
+-- - after_push_length / pushed_on_push_cases: push's two
+--   branches give length + 1 under capacity (landed) and length
+--   (overflow rejection) respectively, with pushed_on_push
+--   true in exactly the first. These are clauses 2-3's size
+--   and return facts, and after_push_length with well_formed
+--   is what keeps size within capacity.
+-- - after_push_top: top_of (after_push frames capacity value)
+--   is Some value in the landed branch (top_of_append) and the
+--   old top in the overflow branch (the identity). This is
+--   clause 3's "the rejected value is not on the stack" read
+--   at the top, and clause 2's "value becomes the new top".
+
+-- `new`: the frame list is empty, so size is 0 and well_formed
+-- is the precondition 0 < capacity. Unfolding the specs
+-- definitions closes every goal.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `push`: two branch families, matching after_push's branches.
+-- - Room (len < capacity): the append is after_push's first
+--   branch; size grows by one and stays within capacity by the
+--   branch fact; after_push_top gives value as the new top
+--   (clause 2).
+-- - Full (len == capacity): after_push's remaining branch is
+--   the identity and pushed_on_push is false; the return
+--   precedes any mutation, so no frame is overwritten or
+--   evicted and the rejected value never lands (clause 3).
+--   Capacity 1 needs no separate argument: the sole frame
+--   simply stays.
+pub push {𝓁} : needs.push-needs {𝓁}
+
+push = record { returns = λ known. grind_qf }
+
+-- `pop`: two branch families, matching after_pop's cases.
+-- - Non-empty: the rebuild is without_top's contract, which is
+--   the ensures list equality; the returned value is the last
+--   frame by the at access, which top_of_none_iff_empty and
+--   the top_go scan identify with popped_on_pop; size drops by
+--   one by prefix_length (clause 4).
+-- - Empty: popped_on_pop is None by top_of_none_iff_empty,
+--   after_pop is the empty prefix, and the return precedes any
+--   mutation, so the stack is unchanged by construction
+--   (clause 5).
+pub pop {𝓁} : needs.pop-needs {𝓁}
+
+pop = record { returns = λ known. grind_qf }
+
+-- `peek`: top_of_none_iff_empty alone. Empty gives None;
+-- non-empty gives the last frame, which is top unfolded. &self,
+-- so nothing changes, and popped_on_pop being top_of is the
+-- peek/pop agreement (clause 6).
+pub peek {𝓁} : needs.peek-needs {𝓁}
+
+peek = record { returns = λ known. grind_qf }
+
+-- `snapshot`: loop invariant — after i iterations, out holds
+-- the first i frames, bottom to top; measure len - i
+-- decreases. At exit i is the frame count and out is the whole
+-- frame list, which is specs.items unfolded. The induction is
+-- on the remaining suffix; &self, so nothing changes
+-- (clause 7).
+pub snapshot {𝓁} : needs.snapshot-needs {𝓁}
+
+snapshot = record { returns = λ known. grind_qf }
+
+-- `size`, `capacity`, `is_empty`, `is_full`: the results are
+-- the spec definitions unfolded; the size bound is
+-- well_formed's count clause, and the flags are size compared
+-- against 0 and capacity (clauses 1 and 7).
+pub size {𝓁} : needs.size-needs {𝓁}
+
+size = record { returns = λ known. grind_qf }
+
+pub capacity {𝓁} : needs.capacity-needs {𝓁}
+
+capacity = record { returns = λ known. grind_qf }
+
+pub is_empty {𝓁} : needs.is_empty-needs {𝓁}
+
+is_empty = record { returns = λ known. grind_qf }
+
+pub is_full {𝓁} : needs.is_full-needs {𝓁}
+
+is_full = record { returns = λ known. grind_qf }
+
+-- `clear`: the frame list becomes empty, so size is 0;
+-- capacity is untouched, so well_formed is the old capacity
+-- fact (clause 8). Unfolding the specs definitions closes
+-- every goal.
+pub clear {𝓁} : needs.clear-needs {𝓁}
+
+clear = record { returns = λ known. grind_qf }
+
+-- `without_top`: loop invariant — after i iterations, out is
+-- prefix i of the frame list; measure len - i decreases. The
+-- loop stops at i + 1 == len, so out is prefix (len - 1),
+-- which is after_pop unfolded; on an empty stack the loop
+-- never runs and prefix (0 - 1) is the empty list. The step
+-- case appends the next frame to the prefix, which is prefix's
+-- own recursion; that append step is induction on the prefix,
+-- stated here so it is not smuggled into pop.
+pub without_top {𝓁} : needs.without_top-needs {𝓁}
+
+without_top = record { returns = λ known. grind_qf }
